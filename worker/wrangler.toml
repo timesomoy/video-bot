@@ -12,7 +12,7 @@ GITHUB_REPO = "YOUR-GITHUB-USER/video-bot"     # owner/name of the repo that hol
 GITHUB_REF = "main"
 WORKFLOW_FILE = "make-video.yml"
 ADMIN_IDS = "123456789"                        # your Telegram numeric id (comma separated for several admins)
-DEFAULT_LIMIT = "3"                            # videos per member per day
+DEFAULT_LIMIT = "13"                            # videos per member per day
 MAX_ACTIVE = "4"                               # videos building at the same time (all members together)
 
 # Secrets (never put these in this file):  wrangler secret put TELEGRAM_BOT_TOKEN | WEBHOOK_SECRET | DONE_SECRET
