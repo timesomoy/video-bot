@@ -124,10 +124,6 @@ def run_payload(payload, send=True):
     av.load_env()
     opts = dict(payload.get("options") or {})
     started = time.time()
-    if payload.get("chat_id") and not os.environ.get("TELEGRAM_BOT_TOKEN"):
-        # without the token nothing can be delivered: fail loudly instead of building a video that is thrown away
-        print("JOB FAILED: TELEGRAM_BOT_TOKEN is empty - add it as a GitHub *secret* (Settings > Secrets and variables > Actions > Secrets).")
-        return False
     with Sandbox() as sb:
         av.OUT = sb.dir / "out"
         av.WORK = av.OUT / "_work"
@@ -217,10 +213,8 @@ def cmd_job(path, encrypted=False):
     if payload.get("uid") and os.environ.get("DONE_URL") and os.environ.get("DONE_SECRET"):
         try:                                                # tell the front end this member's job is over (frees their slot)
             req = urllib.request.Request(os.environ["DONE_URL"], data=json.dumps({"uid": payload["uid"]}).encode(), method="POST",
-                                         headers={"content-type": "application/json", "x-done-secret": os.environ["DONE_SECRET"],
-                                                  "user-agent": "videobot-runner/1.0 (+github-actions)"})   # Python's default UA is often blocked by Cloudflare (error 1010)
+                                         headers={"content-type": "application/json", "x-done-secret": os.environ["DONE_SECRET"]})
             urllib.request.urlopen(req, timeout=20).read()
-            print("  (told the front end this job is over)")
-        except Exception as e:
-            print(f"  ! could not call DONE_URL: {redact(e)[:160]} (the front end frees the slot by itself after a minute or two)")
+        except Exception:
+            pass
     sys.exit(0 if ok else 1)

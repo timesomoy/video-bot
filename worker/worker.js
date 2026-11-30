@@ -81,20 +81,49 @@ export function d1Store(db) {
 // ---------------------------------------------------------------------------------------------------------------
 // the bot
 // ---------------------------------------------------------------------------------------------------------------
-export function createBot({ env, store, tg, github, now = () => Math.floor(Date.now() / 1000), rand = Math.random }) {
+const SLOT_SECONDS = 1800;     // a "video being made" slot lasts at most this long even if nothing ever reports back
+
+export function createBot({ env, store, tg, github, activeRuns = async () => null, now = () => Math.floor(Date.now() / 1000), rand = Math.random }) {
   const admins = adminIds(env);
   const defaultLimit = Number(env.DEFAULT_LIMIT || 3);
   const maxActive = Number(env.MAX_ACTIVE || 4);
-  const say = (chat, text, extra = {}) => tg("sendMessage", { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true, ...extra });
+  let curChat = null, curThread = null, curMsgId = null, curGroup = false;   // the message being handled (one bot object per request)
+  const say = (chat, text, extra = {}) => {
+    const here = chat === curChat;
+    const p = { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true,
+      ...(curThread && here ? { message_thread_id: curThread } : {}),               // answer INSIDE the topic, never in General
+      ...extra };
+    const rm = p.reply_markup;
+    if (curGroup && here && rm && (rm.keyboard || rm.remove_keyboard) && !extra.shared) {
+      // a group has ONE keyboard for everybody unless it is "selective": then only the sender of the replied-to message gets it,
+      // so every person keeps their own menu (their own template/voice choices) in the same topic
+      p.reply_markup = { ...rm, selective: true };
+      p.reply_parameters = { message_id: curMsgId, allow_sending_without_reply: true };
+    }
+    delete p.shared;
+    return tg("sendMessage", p);
+  };
+  const allowedChat = env.ALLOWED_CHAT_ID ? Number(env.ALLOWED_CHAT_ID) : null;
+  const allowedThread = env.ALLOWED_THREAD_ID ? Number(env.ALLOWED_THREAD_ID) : null;
+  async function isGroupMember(uid) {
+    if (allowedChat === null || String(env.AUTO_APPROVE_GROUP || "1") === "0") return false;
+    try {
+      const r = await tg("getChatMember", { chat_id: allowedChat, user_id: uid });
+      return ["creator", "administrator", "member"].includes(r.status) || (r.status === "restricted" && r.is_member === true);
+    } catch { return false; }
+  }
 
   async function ensureUser(from) {
     let u = await store.get(from.id);
     const isAdmin = admins.includes(from.id);
     const name = [from.first_name, from.last_name].filter(Boolean).join(" ") || from.username || String(from.id);
+    const member = !isAdmin && (!u || u.status === "pending") && (await isGroupMember(from.id));
+    if (u && u.status === "pending" && member) { u.status = "approved"; await store.put(u); u.autoApproved = true; }
     if (!u) {
-      u = { id: from.id, name, role: isAdmin ? "admin" : "member", status: isAdmin ? "approved" : "pending", settings: { ...DEFAULTS }, state: "", files: [], files_at: 0, day: "", used: 0, lim: defaultLimit, active_until: 0, created: now() };
+      u = { id: from.id, name, role: isAdmin ? "admin" : "member", status: isAdmin || member ? "approved" : "pending", settings: { ...DEFAULTS }, state: "", files: [], files_at: 0, day: "", used: 0, lim: defaultLimit, active_until: 0, created: now() };
       await store.put(u);
       u.isNew = true;
+      if (member) u.autoApproved = true;
     } else if (isAdmin && (u.role !== "admin" || u.status !== "approved")) {
       u.role = "admin"; u.status = "approved"; await store.put(u);
     }
@@ -196,8 +225,24 @@ export function createBot({ env, store, tg, github, now = () => Math.floor(Date.
   }
 
   // ----- starting a video ----------------------------------------------------------------------------------------
+  // Self-healing: if slots are held but GitHub says no run is queued/in progress, the "done" callback never arrived
+  // (wrong DONE_URL/DONE_SECRET, blocked request ...). Free every slot older than 90 s so nobody is stuck for 30 minutes.
+  async function releaseStale(u, t) {
+    const n = await activeRuns().catch(() => null);
+    if (n !== 0) return 0;
+    let freed = 0;
+    for (const m of await store.list()) {
+      if (m.active_until > t && t - (m.active_until - SLOT_SECONDS) > 90) {
+        if (m.id === u.id) u.active_until = 0;
+        m.active_until = 0; await store.put(m); freed++;
+      }
+    }
+    return freed;
+  }
+
   async function startJob(u, chat, thread, text, files) {
     const t = now();
+    if (u.active_until > t || (await store.activeCount(t)) >= maxActive) await releaseStale(u, t);
     if (u.role !== "admin") {
       if (u.day !== today(t)) { u.day = today(t); u.used = 0; }
       if (u.used >= u.lim) { await store.put(u); return say(chat, `You have used your ${u.lim} videos for today. The counter resets at 00:00 UTC.`); }
@@ -222,15 +267,15 @@ export function createBot({ env, store, tg, github, now = () => Math.floor(Date.
     } catch (e) {
       return say(chat, "I could not start the machine: " + esc(String(e.message || e).slice(0, 200)) + "\nTell the admin.");
     }
-    u.used += 1; u.day = today(t); u.active_until = t + 1800; u.files = []; u.state = ""; await store.put(u);
+    u.used += 1; u.day = today(t); u.active_until = t + SLOT_SECONDS; u.files = []; u.state = ""; await store.put(u);
     await say(chat, `🚀 Started. ${script ? "Using your script." : "Gemini will write the script first."} Template <b>${esc(payload.options.template)}</b>, ${esc(s.gender)} voice, depth ${Number(s.depth)}.\n${quotaLine(u)}\nA private machine builds it now; when it's done, it is deleted.`, mainKeyboard());
   }
 
   // ----- admin ---------------------------------------------------------------------------------------------------
-  async function notifyAdmins(u) {
+  async function notifyAdmins(u, auto = false) {
     for (const a of admins) {
-      await tg("sendMessage", { chat_id: a, text: `🙋 New member wants access:\n<b>${esc(u.name)}</b>  (id <code>${u.id}</code>)`, parse_mode: "HTML",
-        reply_markup: { inline_keyboard: [[{ text: "✅ Approve", callback_data: `ap:${u.id}` }, { text: "⛔ Block", callback_data: `bl:${u.id}` }]] } }).catch(() => {});
+      await tg("sendMessage", { chat_id: a, text: auto ? `✅ <b>${esc(u.name)}</b> (id <code>${u.id}</code>) is a member of the agency group and was approved automatically.` : `🙋 New member wants access:\n<b>${esc(u.name)}</b>  (id <code>${u.id}</code>)`, parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [auto ? [{ text: "⛔ Block", callback_data: `bl:${u.id}` }] : [{ text: "✅ Approve", callback_data: `ap:${u.id}` }, { text: "⛔ Block", callback_data: `bl:${u.id}` }]] } }).catch(() => {});
     }
   }
   async function setStatus(id, status) {
@@ -258,6 +303,17 @@ export function createBot({ env, store, tg, github, now = () => Math.floor(Date.
       const lines = all.map((m) => `${m.status === "approved" ? "✅" : m.status === "blocked" ? "⛔" : "⏳"} ${esc(m.name)} <code>${m.id}</code> ${m.role}${m.role === "admin" ? "" : ` ${m.day === today(now()) ? m.used : 0}/${m.lim}`}`);
       return say(chat, lines.join("\n") || "No members yet.");
     }
+    if (cmd === "/reset") {                       // free a "video being made" slot that is stuck (job crashed before it could report back)
+      if ((arg || "").trim().toLowerCase() === "all") {
+        let n = 0;
+        for (const m of await store.list()) if (m.active_until > 0) { m.active_until = 0; await store.put(m); n++; }
+        return say(chat, `Freed ${n} slot(s).`);
+      }
+      const target = id ? await store.get(id) : u;
+      if (!target) return say(chat, "I don't know that id.");
+      target.active_until = 0; await store.put(target);
+      return say(chat, `Freed the slot of ${esc(target.name)}. They can start a new video now.`);
+    }
     if (cmd === "/stats") {
       const all = await store.list(); const t = now();
       return say(chat, `Members: ${all.length}\nApproved: ${all.filter((m) => m.status === "approved").length}\nBuilding now: ${await store.activeCount(t)}\nVideos started today: ${all.filter((m) => m.day === today(t)).reduce((a, m) => a + m.used, 0)}`);
@@ -271,7 +327,13 @@ export function createBot({ env, store, tg, github, now = () => Math.floor(Date.
     if (!msg.from || msg.from.is_bot) return;
     const chat = msg.chat.id, thread = msg.message_thread_id;
     const isPrivate = msg.chat.type === "private";
+    if (!isPrivate && allowedChat !== null) {
+      if (chat !== allowedChat) return;                                          // other groups: ignored
+      if (allowedThread !== null && Number(thread || 0) !== allowedThread) return;   // other topics of the agency group: ignored
+    }
+    curChat = chat; curThread = thread || null; curMsgId = msg.message_id; curGroup = !isPrivate;
     const u = await ensureUser(msg.from);
+    if (u.autoApproved) await notifyAdmins(u, true);
     if (u.status === "blocked") return;
     if (u.status === "pending") {
       if (isPrivate) await say(chat, "Hi! You're on the waiting list. The admin has to approve you first - I'll message you here when it happens.");
@@ -291,15 +353,25 @@ export function createBot({ env, store, tg, github, now = () => Math.floor(Date.
     const m = text.match(/^\/(\w+)(?:@\w+)?\s*([\s\S]*)$/);
     if (m) {
       const cmd = "/" + m[1].toLowerCase(), arg = m[2].trim();
-      if (["/approve", "/block", "/limit", "/members", "/stats"].includes(cmd)) return u.role === "admin" ? adminCommand(u, chat, cmd, arg) : null;
-      if (cmd === "/start" || cmd === "/menu") return isPrivate ? showMain(u, chat, cmd === "/start" ? `Welcome ${esc(u.name)}! 👋\n${quotaLine(u)}\nSend an <b>idea</b> or a <b>script</b>, or tune the look with the buttons.` : undefined) : say(chat, "Open a private chat with me to use the menu 🙂");
+      if (["/approve", "/block", "/limit", "/members", "/stats", "/reset"].includes(cmd)) return u.role === "admin" ? adminCommand(u, chat, cmd, arg) : null;
+      if (cmd === "/panel") {
+        if (u.role !== "admin" || isPrivate) return;
+        return say(chat, "🎬 <b>Video bot</b> - the buttons below stay here for everybody. Tap <b>New video</b>, or send <code>/video your idea</code>.\nYour own settings (template, voice, video type) are saved per person.", { ...mainKeyboard(), shared: true });
+      }
+      if (cmd === "/start" || cmd === "/menu") return showMain(u, chat, cmd === "/start" ? `Welcome ${esc(u.name)}! 👋\n${quotaLine(u)}\nSend an <b>idea</b> or a <b>script</b>, or tune the look with the buttons.` : undefined);
       if (cmd === "/help") return say(chat, HELP);
       if (cmd === "/status") return say(chat, `${summary(u)}\n${quotaLine(u)}${u.active_until > now() ? "\n⏳ A video is being made." : ""}`);
       if (cmd === "/cancel") { u.state = ""; await store.put(u); return say(chat, "Cancelled.", mainKeyboard()); }
       if (cmd === "/video") return arg ? startJob(u, chat, thread, arg, u.files) : say(chat, "Usage: <code>/video your idea or script</code>");
       return;
     }
-    if (!isPrivate) return;                                   // in groups only /video starts a video (no accidental jobs)
+    const MENU_LABELS = [BTN.newVideo, BTN.template, BTN.voice, BTN.formats, BTN.captions, BTN.frame, BTN.type, BTN.extras, BTN.status, BTN.help];
+    if (!isPrivate && u.state === "" && !MENU_LABELS.includes(text)) {    // ordinary group message: /video, a reply to the bot, or (if enabled) any message in the topic
+      const replyToBot = msg.reply_to_message && msg.reply_to_message.from && msg.reply_to_message.from.is_bot;
+      const plain = String(env.TOPIC_PLAIN_TEXT || "0") === "1";
+      if (!(plain || replyToBot) || text.length < 6) return;
+      return startJob(u, chat, thread, text, u.files);
+    }
 
     if (u.state === "await:type") {
       u.settings.video_type = /^(clear|none|reset)$/i.test(text) ? "" : text.slice(0, 400);
@@ -313,7 +385,7 @@ export function createBot({ env, store, tg, github, now = () => Math.floor(Date.
     const menuOf = { [BTN.template]: "template", [BTN.voice]: "voice", [BTN.formats]: "formats", [BTN.captions]: "captions", [BTN.frame]: "frame", [BTN.type]: "type", [BTN.extras]: "extras" };
     if (menuOf[text]) return showMenu(u, chat, menuOf[text]);
     if (u.state.startsWith("menu:") && (await handleMenuText(u, chat, text))) return;
-    if (u.state.startsWith("menu:")) { await showMain(u, chat); }
+    if (u.state.startsWith("menu:")) { if (!isPrivate) return; await showMain(u, chat); }    // chatter while a menu is open: ignored in the group
     if (text.length < 6) return say(chat, "That's a bit short. Send an idea like “show how to remove a photo background for free”.");
     return startJob(u, chat, thread, text, u.files);
   }
@@ -360,7 +432,14 @@ export default {
       });
       if (r.status !== 204) throw new Error(`GitHub answered ${r.status}`);
     };
-    const bot = createBot({ env, store: d1Store(env.DB), tg, github });
+    const activeRuns = async () => {
+      const r = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/${env.WORKFLOW_FILE || "make-video.yml"}/runs?per_page=20`, {
+        headers: { Authorization: `Bearer ${env.GITHUB_TOKEN}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "videobot-worker" } });
+      if (!r.ok) return null;
+      const d = await r.json();
+      return (d.workflow_runs || []).filter((x) => ["queued", "in_progress", "waiting", "requested", "pending"].includes(x.status)).length;
+    };
+    const bot = createBot({ env, store: d1Store(env.DB), tg, github, activeRuns });
 
     if (url.pathname === "/telegram" && request.method === "POST") {
       if (request.headers.get("x-telegram-bot-api-secret-token") !== env.WEBHOOK_SECRET) return new Response("forbidden", { status: 403 });

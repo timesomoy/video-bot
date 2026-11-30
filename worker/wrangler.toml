@@ -1,17 +1,18 @@
 name = "videobot"
 main = "worker.js"
 compatibility_date = "2026-01-01"
+preview_urls = true
 
 [[d1_databases]]
 binding = "DB"
 database_name = "videobot"
-database_id = "PASTE-THE-ID-FROM-wrangler-d1-create"
+database_id = "d245018f-eced-476a-8edd-f3f43309c08f"
 
 [vars]
-GITHUB_REPO = "YOUR-GITHUB-USER/video-bot"     # owner/name of the repo that holds .github/workflows/make-video.yml
+GITHUB_REPO = "timesomoy/video-bot"     # owner/name of the repo that holds .github/workflows/make-video.yml
 GITHUB_REF = "main"
 WORKFLOW_FILE = "make-video.yml"
-ADMIN_IDS = "123456789"                        # your Telegram numeric id (comma separated for several admins)
+ADMIN_IDS = "6515110045"                        # your Telegram numeric id (comma separated for several admins)
 DEFAULT_LIMIT = "13"                            # videos per member per day
 MAX_ACTIVE = "4"                               # videos building at the same time (all members together)
 
