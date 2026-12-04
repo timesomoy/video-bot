@@ -14,3 +14,25 @@ CREATE TABLE IF NOT EXISTS users (
   active_until INTEGER DEFAULT 0,            -- a job is running until this unix time (cleared by /done)
   created      INTEGER DEFAULT 0
 );
+
+-- the automation's own accounts on websites it had to sign up to (the blob is encrypted by the runner with PAYLOAD_KEY)
+CREATE TABLE IF NOT EXISTS accounts (
+  domain  TEXT PRIMARY KEY,
+  blob    TEXT,
+  created INTEGER DEFAULT 0
+);
+
+-- small key/value settings: custom genres (JSON) and the pinned code version ("ref", empty = always the latest)
+CREATE TABLE IF NOT EXISTS config (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+
+-- topics already covered by auto-topic videos (so the next one is new)
+CREATE TABLE IF NOT EXISTS covered (
+  id    INTEGER PRIMARY KEY AUTOINCREMENT,
+  genre TEXT,
+  title TEXT,
+  url   TEXT,
+  ts    INTEGER
+);
