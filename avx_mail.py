@@ -74,6 +74,12 @@ class TempMail:
         self.address = self.password = self.token = None
         self.seen = set()
 
+    def login(self, address, password):
+        """Re-open a mailbox that was created earlier (the automation's own, persistent account)."""
+        self.token = self.http("POST", API + "/token", {"address": address, "password": password})["token"]
+        self.address, self.password = address, password
+        return self
+
     def create(self):
         if self.address:
             return self.address

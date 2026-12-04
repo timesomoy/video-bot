@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 
 JOB_TIMEOUT = int(os.environ.get("AUTOVIDEO_JOB_TIMEOUT", "1500"))        # seconds
-SCREEN = os.environ.get("AUTOVIDEO_SCREEN", "1920x1080x24")
+SCREEN = os.environ.get("AUTOVIDEO_SCREEN", "1280x720x24")      # 720p: lighter for the machine (smoother capture) and larger text in the final window
 IMG_OK = {".jpg", ".jpeg", ".png", ".webp"}
 
 
@@ -111,19 +111,149 @@ def _download_files(av, files, dest):
 
 
 def _say(av, payload, text):
+    """A normal (new) Telegram message. Used sparingly: the script text, the final files. Progress goes to ONE edited message."""
     if not os.environ.get("TELEGRAM_BOT_TOKEN") or not payload.get("chat_id"):
         print("  >>", text)
         return
     av.tg_say(payload["chat_id"], payload.get("thread_id"), text)
 
 
+class Status:
+    """ONE Telegram message that is edited in place while the job runs (no stream of messages in the chat)."""
+
+    def __init__(self, av, payload, title="🎬 Making your video"):
+        self.av, self.p, self.title = av, payload, title
+        self.mid = payload.get("status_message_id")
+        self.steps = []                       # [text, done]
+        self.last_push, self.dirty = 0.0, False
+        self.live = bool(os.environ.get("TELEGRAM_BOT_TOKEN") and payload.get("chat_id"))
+
+    def render(self, footer=""):
+        shown = self.steps[-7:]
+        lines = [self.title] + [("✅ " if d else "⏳ ") + t for t, d in shown]
+        return "\n".join(lines + ([footer] if footer else []))[:3800]
+
+    def _push(self, text, force=False):
+        if not self.live:
+            print("  >>", text.replace("\n", " | "))
+            return
+        now = time.time()
+        if not force and now - self.last_push < 1.3:                  # Telegram allows about 1 edit per second per chat
+            self.dirty = True
+            return
+        self.last_push, self.dirty = now, False
+        try:
+            if self.mid:
+                self.av.tg_call("editMessageText", {"chat_id": self.p["chat_id"], "message_id": self.mid, "text": text})
+            else:
+                params = {"chat_id": self.p["chat_id"], "text": text}
+                if self.p.get("thread_id"):
+                    params["message_thread_id"] = self.p["thread_id"]
+                self.mid = self.av.tg_call("sendMessage", params).get("message_id")
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                print("  (status update skipped:", redact(e)[:100], ")")
+
+    def stage(self, text):
+        """Start a new stage (the previous one is ticked)."""
+        if self.steps:
+            self.steps[-1][1] = True
+        self.steps.append([text, False])
+        self._push(self.render())
+
+    def finish(self, text, ok=True):
+        for st in self.steps:
+            st[1] = True if ok else st[1]
+        self._push(self.render(("" if ok else "") + text), force=True)
+
+
+def post_covered(av, genre_key, title, url):
+    """Tell the front end which topic was used, so the next auto video picks something new."""
+    base, secret = os.environ.get("DONE_URL", ""), os.environ.get("DONE_SECRET", "")
+    if not (base and secret):
+        return
+    try:
+        req = urllib.request.Request(re.sub(r"/done/?$", "", base) + "/covered", data=json.dumps({"genre": genre_key, "title": title, "url": url}).encode(),
+                                     method="POST", headers={"content-type": "application/json", "x-done-secret": secret, "user-agent": "videobot-runner/1.0"})
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# VIDEO KINDS: each kind is one function  (av, payload, opts, text, status, sandbox) -> av.Job.  Add a new category by writing
+# a function and registering it here (and one line in worker/worker.js KINDS).
+# --------------------------------------------------------------------------------------------------------------------
+KIND_RUNNERS = {}
+
+
+def kind(name):
+    def deco(fn):
+        KIND_RUNNERS[name] = fn
+        return fn
+    return deco
+
+
+@kind("animation")
+def run_animated_explainer(av, payload, opts, text, status, sb):
+    import avx_motion
+    import avx_safety
+    if avx_safety.SECRETISH.search(text) or len(text) > 4000:
+        raise RuntimeError("That text looks like it contains a key/password/card number, or is too long.")
+    job = av.Job("video", brief_text="")
+    job.set_options({"outputs": ["vertical"], "music": opts.get("music"), "music_level": opts.get("music_level")})
+    sbjson = None
+    if text.lstrip().startswith("{"):
+        try:
+            sbjson = json.loads(text)
+        except Exception:
+            sbjson = None
+    avx_motion.run_animation(job, av, sbjson or text, opts, notify=status.stage)
+    return job
+
+
+@kind("screen")
+def run_screen_demo(av, payload, opts, text, status, sb):
+    import avx_gemini
+    import avx_safety
+    if payload.get("mode", "script") == "idea" or (avx_gemini.configured() and not avx_gemini.looks_like_script(text) and text):
+        if avx_gemini.configured():
+            status.stage("Writing the script")
+            try:
+                text = avx_gemini.generate_script(text, style=opts.get("video_type", ""), language=opts.get("language") or "English",
+                                                  seconds=int(opts.get("seconds") or 40), uploads=len(payload.get("files") or []))
+            except Exception as e:
+                raise RuntimeError("Gemini could not write the script: " + redact(e)[:300])
+            payload["_script_text"] = text
+        elif not avx_gemini.looks_like_script(text):
+            raise RuntimeError("That looks like an idea, but no Gemini key is configured in the back end. Send a full script instead, or ask the admin to add GEMINI_API_KEY.")
+    problems = avx_safety.validate_script(text)
+    if problems:
+        raise RuntimeError("I can't run that script:\n- " + "\n- ".join(problems))
+    job = av.Job("video", brief_text=text)
+    job.idea = payload.get("text", "")
+    av.NOTIFY = status.stage                                         # rehearsal progress -> the one status message
+    job.force_gender = (opts.get("gender") or "").lower() or None
+    job.set_options({k: v for k, v in opts.items() if k in ("template", "depth", "outputs", "captions", "frame", "caption_words", "prep",
+                                                           "video_type", "language", "seconds", "music", "music_level")})
+    job.assets = _download_files(av, payload.get("files"), sb.dir) if os.environ.get("TELEGRAM_BOT_TOKEN") else [Path(p) for p in payload.get("local_files", [])]
+    status.stage("Preparing")
+    av.preflight()
+    av.run_job(job)
+    return job
+
+
 def run_payload(payload, send=True):
     import autovideo as av
     import avx_gemini
-    import avx_safety
     av.load_env()
     opts = dict(payload.get("options") or {})
     started = time.time()
+    status = Status(av, payload, "🎞 Making your animated video" if opts.get("kind") == "animation" else "🎬 Making your video")
+    if payload.get("chat_id") and not os.environ.get("TELEGRAM_BOT_TOKEN"):
+        # without the token nothing can be delivered: fail loudly instead of building a video that is thrown away
+        print("JOB FAILED: TELEGRAM_BOT_TOKEN is empty - add it as a GitHub *secret* (Settings > Secrets and variables > Actions > Secrets).")
+        return False
     with Sandbox() as sb:
         av.OUT = sb.dir / "out"
         av.WORK = av.OUT / "_work"
@@ -136,36 +266,26 @@ def run_payload(payload, send=True):
         if hasattr(signal, "SIGALRM"):
             signal.signal(signal.SIGALRM, on_alarm)
             signal.alarm(JOB_TIMEOUT)
+        topic = None
         try:
-            # 1. the script: written by Gemini first (idea mode), or taken as it is
             text = (payload.get("text") or "").strip()
-            if payload.get("mode", "script") == "idea" or (avx_gemini.configured() and not avx_gemini.looks_like_script(text) and text):
-                if avx_gemini.configured():
-                    _say(av, payload, "🧠 Writing the script with Gemini ...")
-                    try:
-                        text = avx_gemini.generate_script(
-                            text, style=opts.get("video_type", ""), language=opts.get("language") or "English",
-                            seconds=int(opts.get("seconds") or 40), uploads=len(payload.get("files") or []))
-                    except Exception as e:
-                        raise RuntimeError("Gemini could not write the script: " + redact(e)[:300])
-                    _say(av, payload, "📝 Script:\n" + text[:3300])
-                elif not avx_gemini.looks_like_script(text):
-                    raise RuntimeError("That looks like an idea, but no Gemini key is configured in the back end. Send a full script instead, or ask the admin to add GEMINI_API_KEY.")
-            # 2. safety checks on whatever script we now have
-            problems = avx_safety.validate_script(text)
-            if problems:
-                raise RuntimeError("I can't run that script:\n- " + "\n- ".join(problems))
-            # 3. the video
-            job = av.Job("video", brief_text=text)
-            job.force_gender = (opts.get("gender") or "").lower() or None
-            job.set_options({k: v for k, v in opts.items() if k in ("template", "depth", "outputs", "captions", "frame", "caption_words")})
-            job.assets = _download_files(av, payload.get("files"), sb.dir) if os.environ.get("TELEGRAM_BOT_TOKEN") else \
-                [Path(p) for p in payload.get("local_files", [])]
-            _say(av, payload, "🎬 Recording in a fresh private browser (about 3-6 minutes) ...")
-            av.preflight()
-            av.run_job(job)
-            # 4. deliver
-            files = [p for p in job.outs.values() if p.exists()] + ([job.transcript] if job.transcript.exists() else [])
+            k = opts.get("kind") or "screen"
+            if payload.get("mode") == "auto":                             # ---- topic button: research something new first
+                import avx_research
+                g = avx_research.resolve_genre(payload.get("genre"))
+                status.stage(f"Researching: {g.get('label', 'new topics')}")
+                search_fn = avx_gemini.search if (g.get("custom") and avx_gemini.configured()) else None
+                complete_fn = avx_gemini.complete if avx_gemini.configured() else None
+                topic, text = avx_research.research(g, payload.get("avoid") or [], k, complete_fn, search_fn, notify=lambda m: print("  ", m))
+                payload["text"] = text
+                payload["mode"] = "idea"
+                status.stage("Topic: " + topic["title"][:70])
+            runner = KIND_RUNNERS.get(k) or KIND_RUNNERS["screen"]
+            job = runner(av, payload, opts, text, status, sb)
+            status.stage("Sending the video")
+            # deliver
+            files = [p for p in job.outs.values() if p.exists()]
+            extras = set(opts.get("extras") or [])
             if send and os.environ.get("TELEGRAM_BOT_TOKEN") and payload.get("chat_id"):
                 big = []
                 for p in files:
@@ -175,25 +295,32 @@ def run_payload(payload, send=True):
                     except Exception as e:
                         print(f"  (could not send {p.name}: {redact(e)[:120]})")
                         big.append(p)
+                if "transcript" in extras and job.transcript.exists():
+                    av.tg_send_file(payload["chat_id"], payload.get("thread_id"), job.transcript, caption="transcript")
+                if "script" in extras and payload.get("_script_text"):
+                    _say(av, payload, "📝 Script\n" + payload["_script_text"][:3500])
                 if big:
-                    _say(av, payload, "Some files were too big for Telegram and could not be sent: " + ", ".join(x.name for x in big))
+                    _say(av, payload, "Some files were too big for Telegram: " + ", ".join(x.name for x in big))
             else:
                 keep = Path(payload.get("keep_dir") or "out_video")
                 keep.mkdir(parents=True, exist_ok=True)
-                for p in files:
+                for p in files + ([job.transcript] if job.transcript.exists() else []):
                     shutil.copy(p, keep / p.name)
                 print("  results copied to", keep)
-            _say(av, payload, f"✅ Done in {int(time.time() - started)} s. 🧹 This session is closed and everything from it was deleted.")
+            if topic:
+                post_covered(av, (payload.get("genre") or {}).get("key", ""), topic["title"], topic["url"])
+            ver = os.environ.get("AVX_VERSION", "")[:7]
+            m, sec = divmod(int(time.time() - started), 60)
+            status.finish(f"✅ Ready in {m}m {sec:02d}s" + (f"  ·  v{ver}" if ver else "") + "\n🧹 This session was deleted.")
             return True
         except BaseException as e:
             msg = redact(e)
             print("JOB FAILED:", msg)
-            _say(av, payload, "❌ " + msg[:900] + "\n🧹 Session closed and deleted.")
+            status.finish("❌ " + msg[:900] + "\n🧹 Session closed and deleted.", ok=False)
             return False
         finally:
             if hasattr(signal, "SIGALRM"):
                 signal.alarm(0)
-    # leaving the with-block removed the temp dir, the profile, the virtual screen
 
 
 def decrypt_payload(b64, key_b64):
@@ -213,8 +340,10 @@ def cmd_job(path, encrypted=False):
     if payload.get("uid") and os.environ.get("DONE_URL") and os.environ.get("DONE_SECRET"):
         try:                                                # tell the front end this member's job is over (frees their slot)
             req = urllib.request.Request(os.environ["DONE_URL"], data=json.dumps({"uid": payload["uid"]}).encode(), method="POST",
-                                         headers={"content-type": "application/json", "x-done-secret": os.environ["DONE_SECRET"]})
+                                         headers={"content-type": "application/json", "x-done-secret": os.environ["DONE_SECRET"],
+                                                  "user-agent": "videobot-runner/1.0 (+github-actions)"})   # Python's default UA is often blocked by Cloudflare (error 1010)
             urllib.request.urlopen(req, timeout=20).read()
-        except Exception:
-            pass
+            print("  (told the front end this job is over)")
+        except Exception as e:
+            print(f"  ! could not call DONE_URL: {redact(e)[:160]} (the front end frees the slot by itself after a minute or two)")
     sys.exit(0 if ok else 1)

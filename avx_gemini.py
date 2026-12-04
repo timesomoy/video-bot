@@ -157,11 +157,14 @@ What the robot can do (left of ||, plain English or tags):
 - Type "<text>" in the <field name>         [type Field | text]   (add [press enter] to submit)
 - Upload a photo                            [upload Upload photo]   (uses the image the user sent, or a built-in sample)
 - Look around                               [explore 3]   (pointer visits the main controls; use on single-screen pages)
-- Wait                                      [wait 2]
+- Wait a fixed time                         [wait 2]
+- Wait until something shows up             [waitfor Download | 25]   (text that appears when a result is ready, max seconds)
 Chat boxes: to show a chat app, use [type Message | your question] then [press enter].
 Sign-up demos (ONLY for services that allow throw-away e-mail, no captcha/phone/payment): [type Email | {email}] [type Password | {password}] then click the sign-up button, then [verify] opens the confirmation link from the temp inbox, or [type Code | {code}] types a one-time code. Never invent other credentials.
 
 Rules:
+0. A TUTORIAL MUST SHOW THE RESULT. If the video teaches how to do something, perform the whole flow on screen: open the tool, give it its input (type text / upload a photo), start it, [waitfor <text that appears when it is done>], then scroll to / point at the result. Never finish before the result is visible. Prefer free tools that need no sign-up and no captcha.
+0b. Say the EXACT words that are on the screen (button names, headings, menu items) in the narration: the cursor moves to those words and underlines them while they are spoken. Name what each control does.
 1. Scene 1 opens the website. At most 3 actions per scene, in the same order as the narration.
 2. Use only real, public pages. If you are not sure a button exists, use Look around instead of Click. Single-screen pages cannot scroll: do not use Scroll there.
 3. Narration: energetic, confident tech-tips reel, strong hook in the first scene, present tense, short punchy sentences, 8-20 words per scene, no emojis, do not read URLs aloud, no claims the video cannot show.
@@ -171,7 +174,7 @@ Rules:
 
 
 def build_system(style="", language="English", seconds=40, uploads=0):
-    scenes = "5 to 7" if seconds <= 45 else "7 to 9"
+    scenes = "6 to 8" if seconds <= 45 else "8 to 11"
     s = SCRIPT_RULES.replace("<<SECONDS>>", str(seconds)).replace("<<SCENES>>", scenes).replace("<<LANGUAGE>>", language or "English")
     if uploads:
         s += f"\nThe user attached {uploads} image(s): you may use [upload ...] where it makes sense.\n"
@@ -226,3 +229,46 @@ def generate_script(idea, style="", language="English", seconds=40, uploads=0, c
         if script_ok(last):
             return last
     raise GeminiError("the generated script was not in the expected format:\n" + last[:300])
+
+
+REVISION_RULES = """You are revising a screen-demo script after a REHEARSAL. A robot already tried the script in a real browser and wrote a PREP REPORT.
+Rewrite the whole script (same format and rules as before) so that EVERY step works:
+- Use only buttons, fields and texts that the report says are really on the page (copy their exact wording).
+- A step that failed must be removed or replaced by one that the report shows is possible.
+- If a site shows a captcha / human verification, blocks automation, is parked or empty, or needs an account that could not be created, move the demo to a DIFFERENT well-known free website or tool that does the same job without those problems. Keep the video's goal and tone.
+- If the report says the result takes N seconds, use [waitfor <result text> | 25] and write narration that covers that time.
+- Keep the tutorial complete: input, action, visible result.
+Output ONLY the corrected script."""
+
+
+def revise_script(script, report, idea="", style="", language="English", seconds=40, uploads=0, complete_fn=None):
+    complete_fn = complete_fn or complete
+    system = build_system(style, language, seconds, uploads) + "\n" + REVISION_RULES
+    user = f"Original idea: {idea.strip()[:600] or '(see script)'}\n\nCURRENT SCRIPT:\n{script}\n\nPREP REPORT:\n{report}"
+    last = ""
+    for attempt in range(2):
+        raw = complete_fn(system, user if attempt == 0 else user + "\n\nYour last answer was not a valid script. Output ONLY the script lines.")
+        last = clean_script(raw)
+        if script_ok(last):
+            return last
+    raise GeminiError("the revised script was not in the expected format")
+
+
+def search(system, user, post=_post, sleep=time.sleep):
+    """Gemini with Google Search grounding (fresh web pages). Uses GEMINI_SEARCH_MODEL (default gemini-2.5-flash), then the usual models.
+    Note: grounded prompts have their own free allowance and may be billed on paid projects: use sparingly (once per video)."""
+    key = get_key()
+    if not key:
+        raise GeminiError("no Gemini key configured")
+    first = normalize_model(os.environ.get("GEMINI_SEARCH_MODEL") or "gemini-2.5-flash")
+    errors = []
+    for model in [first] + [m for m in model_list() if m != first]:
+        body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "tools": [{"google_search": {}}], "generationConfig": {"temperature": 0.3, "maxOutputTokens": 3000}}
+        try:
+            txt = extract_text(post(f"{BASE}/models/{model}:generateContent", body, key))
+            if txt:
+                return txt
+        except Exception as e:
+            errors.append(f"{model}: {str(e)[:100]}")
+    raise GeminiError("search grounding failed: " + " | ".join(errors)[:400])

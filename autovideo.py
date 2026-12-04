@@ -96,7 +96,10 @@ OUTPUTS = ["vertical", "instagram"]   # any of: "vertical" (reel layout) | "inst
 VERT_SIZE = (1080, 1920)          # 9:16 reel canvas: title on top, video in the middle, subtitles below
 VERT_WINDOW = (960, 640)          # the video window inside the reel canvas
 VERT_ZOOM = 1.15                  # base zoom inside that window so text stays readable on a phone
-IG_SIZE = (1080, 1350)            # Instagram feed 4:5 (1080 wide x 1350 tall). 3:4 grid-friendly alternative: (1080, 1440)
+IG_SIZE = (1080, 1440)            # Instagram feed 3:4 (matches the profile grid, 2026). Reels/Stories use the 9:16 "vertical" output.
+IG45_SIZE = (1080, 1350)          # Instagram feed 4:5 (the classic portrait size, output name "instagram45")
+NOTIFY = print                    # avx_job replaces this with "send a Telegram message to the member"
+SYNC_MODE = os.environ.get("AUTOVIDEO_SYNC", "1") != "0"   # voice-first, real-time choreography (set AUTOVIDEO_SYNC=0 for the old speed-ramp edit)
 DEFAULT_TEMPLATE = "clean-light"      # see `python avx_templates.py preview sheet.png`; per video: "Template: neon" or the bot button
 CAPTION_WORDS = 4                 # words per subtitle page (the spoken word is highlighted)
 BOT_START_DELAY = 15              # seconds the bot waits (after warning you) before it takes over the mouse
@@ -260,7 +263,7 @@ class Job:
         self.options = {k: v for k, v in (opts or {}).items() if v not in (None, "")}
         outs = self.options.get("outputs")
         if outs:
-            outs = [o for o in outs if o in ("vertical", "instagram", "landscape")] or list(OUTPUTS)
+            outs = [o for o in outs if o in ("vertical", "instagram", "instagram45", "landscape")] or list(OUTPUTS)
             self.outs = {t: self.out_dir / f"{self.name}_{t}.mp4" for t in outs}
             self.final = next(iter(self.outs.values()))
         return self
@@ -406,7 +409,7 @@ def validate_plan(path):
 
 # ---- built-in planner: no AI, no network, no opencode ----------------------
 URL_RE = re.compile(r"https?://[^\s)\"'<>]*[^\s)\"'<>.,;:!?]")
-TAG_RE = re.compile(r"\[(goto|click|hover|type|scroll|wait|press|explore|upload|verify)\b\s*([^\]]*)\]", re.I)
+TAG_RE = re.compile(r"\[(goto|click|hover|type|scroll|waitfor|wait|press|explore|upload|verify)\b\s*([^\]]*)\]", re.I)
 META_RE = re.compile(r"^\s*(video|title|tone|style|language|voice|gender|music|note|notes|tag|category|part|brand|template|depth|outputs|captions|frame)\s*:\s*(.*)$", re.I)
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z\u0980-\u09FF\"\u201c])")
 CLAUSE_SPLIT = re.compile(r"\s*(?:,\s*)?(?:and\s+)?then\s+|,\s+(?=(?:click|press|pick|choose|select|open|scroll|type|search|hover)\b)"
@@ -444,6 +447,12 @@ def parse_tags(line):
                 acts.append({"scroll": int(float(v))})
             except ValueError:
                 acts.append({"scroll": 800})
+        elif k == "waitfor":                                  # [waitfor Download | 25]  wait until this text is on the page
+            f, _, secs = v.partition("|")
+            try:
+                acts.append({"waitfor": [f.strip(), float(secs) if secs.strip() else 25.0]})
+            except ValueError:
+                acts.append({"waitfor": [f.strip(), 25.0]})
         elif k == "wait":
             try:
                 acts.append({"wait": float(v or 2)})
@@ -534,6 +543,10 @@ def clause_actions(c, hints):
     if m:
         t = resolve_target(m.group(1), hints)
         return [{"hover": t}] if t else []
+    m = re.match(r"(?i)(?:wait|pause)\s+(?:for|until)\s+(?:the\s+|a\s+|an\s+|your\s+)?(.+?)(?:\s+to\s+(?:appear|load|show(?:\s+up)?|finish|be\s+ready|complete))?$", c)
+    if m and not re.fullmatch(r"(?i)\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds?)?", m.group(1).strip()):
+        t = resolve_target(m.group(1), hints) or m.group(1).strip()
+        return [{"waitfor": [t, 25.0]}]
     if re.match(r"(?i)(?:wait|pause)\b", c):
         return [{"wait": 2}]
     m = re.match(r"(?i)(?:click|press|tap|hit|pick|choose|select|open|go to|navigate to|visit|start|try|launch)\s+(?:on\s+)?(.+)", c)
@@ -793,7 +806,7 @@ def mouse_move(x, y, dur=None):
     pg = _pg()
     p0 = tuple(pg.position())
     f, dist = human_path(p0, (x, y))
-    dur = dur or min(1.3, max(0.45, 0.35 + dist / 1800))
+    dur = dur or min(1.9, max(0.60, 0.45 + dist / 1150))          # slower, calmer travel = smoother video
     t0 = time.perf_counter()
     while True:
         u = (time.perf_counter() - t0) / dur
@@ -816,10 +829,13 @@ def wheel(notches):
     """Real mouse-wheel scrolling. Positive = down. One notch is about 100 px in Chrome."""
     pg = _pg()
     d = -1 if notches > 0 else 1                 # pyautogui: positive scrolls UP
-    if not IS_WIN:                               # X11: one wheel click is about 96 px in Chrome
-        for _ in range(abs(int(notches))):
+    if not IS_WIN:                               # X11: one wheel click is about 96 px; Chrome animates each one (smooth scrolling)
+        n = abs(int(notches))
+        for k in range(n):
             pg.scroll(d)
-            time.sleep(random.uniform(0.06, 0.12))
+            u = (k + 0.5) / max(1, n)               # eased cadence: slow start, steady middle, gentle stop
+            gap = 0.095 + 0.20 * (1 - math.sin(math.pi * u)) ** 2
+            time.sleep(gap * random.uniform(0.93, 1.07))
         return
     for _ in range(abs(int(notches))):
         for _ in range(3):
@@ -894,12 +910,14 @@ class Session:
     """Starts a throw-away browser. Playwright is attached ONLY to read element positions and to verify results;
     every move, click, key and scroll is done by the real OS mouse and keyboard."""
 
-    def __init__(self, assets=None):
+    def __init__(self, assets=None, profile=None, keep_profile=False):
         self.region = work_area()
+        self.keep_profile = keep_profile      # True: the rehearsal's profile (cookies, cache, consent) is kept for the recording
         self.assets = list(assets or [])      # images the user sent (or a generated sample) for [upload ...]
         self.upload_file = None               # file the next native file-chooser should receive
         self.mail, self.mail_state = None, {}
-        self.profile = Path(tempfile.mkdtemp(prefix="autovideo_profile_"))
+        self.profile = Path(profile) if profile else Path(tempfile.mkdtemp(prefix="autovideo_profile_"))
+        self.profile.mkdir(parents=True, exist_ok=True)
         self.port = free_port()
         self.proc = self.pw = self.browser = self.ctx = self.page = None
         self.ax = self.ay = self.b0 = self.dpr0 = None   # page px -> physical screen px:  screen = a + b * client
@@ -933,7 +951,7 @@ class Session:
                 "--disable-features=Translate,TranslateUI,OptimizationHints,PrivacySandboxSettings4", "about:blank"]
         if not IS_WIN:                                           # Linux / Xvfb / containers
             x, y, w, h = self.region
-            args[1:1] = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--force-device-scale-factor=1",
+            args[1:1] = ["--no-sandbox", "--test-type", "--disable-dev-shm-usage", "--enable-smooth-scrolling", "--disable-gpu", "--force-device-scale-factor=1",
                          f"--window-position={x},{y}", f"--window-size={w},{h}", "--disable-infobars",
                          "--autoplay-policy=no-user-gesture-required", "--use-fake-ui-for-media-stream"]
         self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -987,6 +1005,15 @@ class Session:
 
     def cleanup(self):
         """Kill the browser and delete the whole profile: history, cookies, cache, session."""
+        if self.keep_profile and self.browser and self.proc:       # the profile is reused: close Chrome GRACEFULLY so cookies are saved
+            try:
+                self.browser.new_browser_cdp_session().send("Browser.close")
+                for _ in range(40):
+                    if self.proc.poll() is not None:
+                        break
+                    time.sleep(0.25)
+            except Exception:
+                pass
         try:
             if self.browser:
                 self.browser.close()
@@ -1005,6 +1032,8 @@ class Session:
                     os.killpg(os.getpgid(self.proc.pid), 9)          # the whole browser process tree
                 except Exception:
                     self.proc.kill()
+        if self.keep_profile:
+            return
         for _ in range(20):
             try:
                 shutil.rmtree(self.profile)
@@ -1241,8 +1270,8 @@ class Recorder:
         else:
             src = ["-f", "gdigrab", "-framerate", str(FPS), "-offset_x", str(x), "-offset_y", str(y),
                    "-video_size", f"{w}x{h}", "-draw_mouse", str(dm), "-i", "desktop"]
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *src, "-c:v", "libx264", "-preset", "ultrafast",
-               "-crf", "14", "-pix_fmt", "yuv420p", "-progress", "pipe:1", "-stats_period", "0.05", str(self.out)]
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *(["-thread_queue_size", "1024"] if not IS_WIN else []), *src,
+               "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "17" if not IS_WIN else "14", "-pix_fmt", "yuv420p", "-progress", "pipe:1", "-stats_period", "0.05", str(self.out)]
         env = dict(os.environ, __COMPAT_LAYER="HIGHDPIAWARE") if IS_WIN else dict(os.environ)
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, env=env)
@@ -1254,7 +1283,15 @@ class Recorder:
             raise RuntimeError(f"Screen recording did not start. {err}")
 
     def _read(self):
+        self.stats = {}
         for line in self.proc.stdout:
+            if "=" in line:
+                k, _, v = line.strip().partition("=")
+                if k in ("frame", "dup_frames", "drop_frames"):
+                    try:
+                        self.stats[k] = int(v)
+                    except ValueError:
+                        pass
             if not self.ready.is_set() and line.startswith("out_time_us="):
                 try:
                     v = int(line.split("=")[1])
@@ -1342,9 +1379,26 @@ def do_action(sess, a, rec, events):
         type_text(sess, re.sub(r"^https?://", "", a["goto"]))
         time.sleep(0.25)
         pg.press("enter")
+        if getattr(sess, "nav_hook", None):
+            sess.nav_hook()
         sess.focus.append([t_focus, rec.clock(), fx, fy])
         sess.mark("load")
         wait_loaded(sess)
+    elif "waitfor" in a:                                         # read-only: Playwright only WATCHES for the text
+        label, secs = a["waitfor"]
+        sess.mark("wait")
+        t0 = time.time()
+        found = False
+        while time.time() - t0 < float(secs):
+            try:
+                if sess.page.get_by_text(re.compile(re.escape(label), re.I)).first.is_visible():
+                    found = True
+                    break
+            except Exception:
+                pass
+            drift(rec.clock, 0.5)                                # the pointer stays alive while we wait
+        print(f"    waited {time.time() - t0:.1f}s for '{label}' ({'appeared' if found else 'did not appear'})")
+        time.sleep(0.4)
     elif "wait" in a:
         sess.mark("wait")
         time.sleep(float(a["wait"]))
@@ -1520,6 +1574,7 @@ def perform(sess, rec, plan):
 VOICES = {                     # defaults until you run `voice-lab` (it measures voices against your reference video)
     "en": {"male": "en-US-AndrewNeural", "female": "en-US-AvaNeural"},
     "bn": {"male": "bn-BD-PradeepNeural", "female": "bn-BD-NabanitaNeural"},
+    "hi": {"male": "hi-IN-MadhurNeural", "female": "hi-IN-SwaraNeural"},
 }
 VOICE_CANDIDATES = {
     "male": ["en-US-AndrewMultilingualNeural", "en-US-BrianMultilingualNeural", "en-US-AndrewNeural", "en-US-BrianNeural",
@@ -1533,6 +1588,11 @@ PROFILE_FILE = ROOT / "voice_profile.json"
 # Measured on the reference video with analyze_voice() (same function `voice-profile` runs on any file):
 REFERENCE_VOICE = {"f0_median": 175.8, "f0_p25": 145.5, "f0_p75": 219.2, "rate": 8.77}
 FORCE_GENDER = None            # set by --male / --female / --voice on the command line, or by /voice in the bot
+
+
+def is_devanagari(text):
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and sum("\u0900" <= c <= "\u097f" for c in letters) / len(letters) > 0.3
 
 
 def is_bengali(text):
@@ -1557,7 +1617,7 @@ def resolve_voice(plan, force=None, depth=None):
     post-processing in avx_voice.deepen()."""
     import avx_voice as vv
     texts = " ".join(sc["say"] for sc in plan["scenes"])
-    lang = "bn" if is_bengali(texts) else "en"
+    lang = "bn" if is_bengali(texts) else ("hi" if is_devanagari(texts) else "en")
     gender = (plan.get("gender") or force or FORCE_GENDER or DEFAULT_GENDER or "male").lower()
     if gender not in ("male", "female"):
         gender = "male"
@@ -1957,6 +2017,27 @@ def build_timeline(sj, durs):
     return dict(src=src, pos=pos, n_out=n_out, outs=[pos[f] / FPS for f in first], atempos=atempos, to_out=to_out)
 
 
+def report_capture_health(sj):
+    """ffmpeg's own counters: frames it had to DUPLICATE (capture too slow) or DROP. Near 0 = smooth recording."""
+    c = sj.get("capture") or {}
+    n, dup, drop = c.get("frame", 0), c.get("dup_frames", 0), c.get("drop_frames", 0)
+    if n:
+        verdict = "smooth" if (dup + drop) / n < 0.02 else "SLOW MACHINE: expect small stutters (lower AUTOVIDEO_SCREEN or use a stronger machine)"
+        print(f"    capture health: {n} frames, {dup} duplicated, {drop} dropped -> {verdict}")
+
+
+def build_timeline_sync(sj, durs):
+    """Voice-first recordings play at NORMAL speed (no speed ramps): output time == recording time, and every scene's
+    narration starts exactly where the director started it."""
+    vs, total = sj["voice_starts"], sj["total"]
+    n_out = int(math.ceil(total * FPS))
+    src = np.arange(n_out)
+    outs = [0.0] + [v - LEAD for v in vs[1:]]
+    leads = [vs[0]] + [LEAD] * (len(vs) - 1)
+    return dict(src=src, pos=src.astype(np.float64), n_out=n_out, outs=outs, atempos=[1.0] * len(vs), leads=leads,
+                to_out=lambda t: t)
+
+
 def build_audio_track(work, files, tl, durs, out_wav):
     """Voice placed on the output timeline: scene i speaks from LEAD seconds after the scene starts."""
     d = work / "voice"
@@ -1966,10 +2047,11 @@ def build_audio_track(work, files, tl, durs, out_wav):
         o0 = tl["outs"][i]
         o1 = tl["outs"][i + 1] if i + 1 < len(files) else total
         L = o1 - o0
-        if durs[i] / tl["atempos"][i] + LEAD > L + 0.05:
-            print(f"    ! scene {i + 1}: narration is {durs[i] / tl['atempos'][i] + LEAD - L:.2f}s longer than its footage")
+        ld = tl.get("leads", [LEAD] * len(files))[i]
+        if durs[i] / tl["atempos"][i] + ld > L + 0.05:
+            print(f"    ! scene {i + 1}: narration is {durs[i] / tl['atempos'][i] + ld - L:.2f}s longer than its footage")
         flt = (f"atempo={tl['atempos'][i]:.4f}," if abs(tl["atempos"][i] - 1) > 1e-3 else "") + \
-              f"adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={L:.3f},atrim=0:{L:.3f}"
+              f"adelay={int(ld * 1000)}:all=1,apad=whole_dur={L:.3f},atrim=0:{L:.3f}"
         p = d / f"seg_{i:02d}.wav"
         run(["ffmpeg", "-y", "-v", "error", "-i", str(f), "-af", flt, "-ar", "44100", "-ac", "2", str(p)])
         parts.append(p)
@@ -2097,17 +2179,13 @@ def build_targets(job, plan, sw, sh):
     cap_style, cap_cs, accent = tp.caption_style_for(template, job.opt("captions"))
     for name in job.outs:
         capx = {"style": cap_style, "cs": cap_cs, "accent": accent}
-        if name == "vertical":
-            W, H = VERT_SIZE
+        if name in ("vertical", "instagram", "instagram45"):                           # all use the template: title, device frame, subtitles
+            W, H = {"vertical": VERT_SIZE, "instagram": IG_SIZE, "instagram45": IG45_SIZE}[name]
             iw, ih = VERT_WINDOW
-            x0, y0 = (W - iw) // 2, int(H * 0.335)
+            x0, y0 = (W - iw) // 2, int(H * {"vertical": 0.335, "instagram": 0.30, "instagram45": 0.285}[name])
             base, alpha = vertical_base(plan, W, H, iw, ih, x0, y0, template, job.opt("frame"))
-            cap = {"size": int(W * 0.076), "max_w": int(W * 0.9), "cy": int(H * 0.80), **capx}
+            cap = {"size": int(W * 0.076), "max_w": int(W * 0.9), "cy": int(H * (0.80 if name == "vertical" else 0.865 if name == "instagram" else 0.865)), **capx}
             zoom = VERT_ZOOM
-        elif name == "instagram":
-            W, H = IG_SIZE
-            iw, ih, x0, y0, base, alpha, cap = W, H, 0, 0, None, None, None       # full screen, no subtitles
-            zoom = 1.0
         else:                                                                      # landscape
             if STYLE == "recordly":
                 W, H = OUT_W, OUT_H
@@ -2167,9 +2245,19 @@ def make_cursor_sprites(size):
 
 
 def blit_cursor(frame, sprite, x, y):
+    """Draw the cursor at a SUB-PIXEL position (the sprite is shifted with bilinear filtering), so slow movements are smooth."""
     pm, al, hot = sprite
     h, w = al.shape[:2]
-    x0, y0 = int(round(x - hot)), int(round(y - hot))
+    ix, iy = int(math.floor(x - hot)), int(math.floor(y - hot))
+    fx, fy = (x - hot) - ix, (y - hot) - iy
+    if fx > 1e-3 or fy > 1e-3:
+        M = np.float32([[1, 0, fx], [0, 1, fy]])
+        pm = cv2.warpAffine(pm, M, (w + 1, h + 1), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        al = cv2.warpAffine(al, M, (w + 1, h + 1), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        if al.ndim == 2 and sprite[1].ndim == 3:
+            al = al[..., None]
+        h, w = al.shape[:2]
+    x0, y0 = ix, iy
     fx0, fy0 = max(0, x0), max(0, y0)
     fx1, fy1 = min(frame.shape[1], x0 + w), min(frame.shape[0], y0 + h)
     if fx1 <= fx0 or fy1 <= fy0:
@@ -2189,34 +2277,59 @@ def cursor_arrays(cursor, t_src):
     return np.interp(t_src, ct, cx), np.interp(t_src, ct, cy), np.interp(t_src, ct, cd) > 0.5, (ct, cd, cx, cy)
 
 
-def camera_path(z_arr, tx, ty, sw, sh, aspect):
-    """Camera centre follows the target (the real pointer, or the address bar while a URL is typed) but only once it leaves
-    the middle of the view (a dead zone), and it glides. `aspect` is the shape of the output window."""
+def camera_zoom_track(ev, n, fps=FPS, strong=1.12, weak=1.04):
+    """Zoom over time as a SMOOTH curve: soft bumps around typing/clicking (strong) and pointing (weak), merged when close
+    together, then Gaussian-smoothed (zero phase: it never lags and never has a corner)."""
+    z = np.ones(n)
+    for t, x, y, k in ev:
+        amp = strong if k in ("click", "type") else weak if k == "look" else 1.0
+        if amp <= 1.0:
+            continue
+        a, b, c = int((t - 0.9) * fps), int((t + 1.5) * fps), int((t + 2.4) * fps)
+        ramp = max(1, int(0.9 * fps))
+        for i in range(max(0, a), min(n, c)):
+            u = (i - a) / ramp if i < a + ramp else (1.0 if i <= b else 1.0 - (i - b) / max(1, c - b))
+            z[i] = max(z[i], 1.0 + (amp - 1.0) * float(np.clip(u, 0, 1)))
+    return smooth(z, 0.45 * fps)
+
+
+def camera_path(z_arr, tx, ty, sw, sh, aspect, px=None, py=None, fps=FPS):
+    """Camera centre per frame. It follows the target (tx,ty: the pointer, or the address bar while a URL is typed) only once it
+    leaves the middle of the view, is smoothed in both directions (no jerks), and is then CLAMPED so that the real pointer
+    (px,py) always stays inside the visible crop (the old camera could lose the cursor, which looked like blinking)."""
     bw, bh = (sh * aspect, float(sh)) if sh * aspect <= sw else (float(sw), sw / aspect)
     n = len(z_arr)
+    px = np.asarray(tx if px is None else px, float)
+    py = np.asarray(ty if py is None else py, float)
+    half = np.stack([bw / z_arr, bh / z_arr], axis=1) / 2.0
+    gx, gy = smooth(np.asarray(tx, float), 0.22 * fps), smooth(np.asarray(ty, float), 0.22 * fps)
     cam = np.zeros((n, 2))
     c = np.array([sw / 2.0, sh / 2.0])
-    for k in range(n):
-        half = np.array([bw / z_arr[k], bh / z_arr[k]]) / 2.0
-        d = np.array([tx[k], ty[k]]) - c
-        lim = half * 0.45
-        c = c + np.where(np.abs(d) > lim, d - np.sign(d) * lim, 0.0) * 0.10
-        c = np.clip(c, half, np.array([sw, sh]) - half)
+    for k in range(n):                                         # dead zone: only move when the target leaves the middle 36%
+        d = np.array([gx[k], gy[k]]) - c
+        lim = half[k] * 0.36
+        c = c + np.where(np.abs(d) > lim, d - np.sign(d) * lim, 0.0) * 0.14
         cam[k] = c
+    for axis, (raw, size) in enumerate(((px, sw), (py, sh))):
+        cam[:, axis] = smooth(cam[:, axis], 0.35 * fps)
+        for _ in range(2):                                     # keep the pointer inside the central 70% of the crop, then soften
+            lo, hi = raw - half[:, axis] * 0.70, raw + half[:, axis] * 0.70
+            cam[:, axis] = np.minimum(np.maximum(cam[:, axis], lo), hi)
+            cam[:, axis] = smooth(cam[:, axis], 0.10 * fps)
+        lo, hi = raw - half[:, axis] * 0.74, raw + half[:, axis] * 0.74          # final guarantee (after the last smoothing)
+        cam[:, axis] = np.clip(np.minimum(np.maximum(cam[:, axis], lo), hi), half[:, axis], size - half[:, axis])
     return cam, bw, bh
 
 
-def build_final_audio(wav, total, out):
-    """Voice (+ optional music that ducks under it): loudness-normalised, faded out."""
-    music = ROOT / MUSIC_FILE
+def build_final_audio(wav, total, out, music=None, vol=0.0):
+    """Voice (+ optional music bed that ducks under it): loudness-normalised, faded out. `music` = a file from avx_music.resolve()."""
     fo = f"afade=t=out:st={max(0, total - FADE_OUT):.3f}:d={FADE_OUT}"
     chain = ("loudnorm=I=-16:TP=-1.5:LRA=11," if LOUDNORM else "") + "aresample=44100"
-    if music.exists():
-        fc = (f"[0:a]{chain},asplit[vc1][vc2];[1:a]volume={MUSIC_VOLUME}[m];"
-              f"[m][vc1]sidechaincompress=threshold=0.02:ratio=10:attack=30:release=500[md];"
-              f"[md][vc2]amix=inputs=2:duration=longest:dropout_transition=0,volume=2,{fo}[a]")
-        run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-stream_loop", "-1", "-i", str(music), "-filter_complex", fc,
-             "-map", "[a]", "-t", f"{total:.3f}", str(out)])
+    if music:
+        import avx_music
+        norm = Path(out).with_name("voice_norm.wav")
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-af", f"{chain},apad=whole_dur={total:.3f}", "-t", f"{total:.3f}", str(norm)])
+        avx_music.add_bed(norm, music, vol, total, out)
     else:
         run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-af", f"{chain},{fo}", "-t", f"{total:.3f}", str(out)])
 
@@ -2229,7 +2342,7 @@ def write_transcript(job, plan, tl, durs):
     """The voice transcript as a .txt: one timed line per scene, then the whole text as one paragraph."""
     lines = [str(plan.get("title") or job.name), ""]
     for i, sc in enumerate(plan["scenes"]):
-        lines.append(f"[{mmss(tl['outs'][i] + LEAD)}] {sc['say']}")
+        lines.append(f"[{mmss(tl['outs'][i] + tl.get('leads', [LEAD] * len(plan['scenes']))[i])}] {sc['say']}")
     lines += ["", "FULL TEXT", " ".join(sc["say"] for sc in plan["scenes"]), ""]
     job.transcript.write_text("\n".join(lines), encoding="utf-8")
 
@@ -2237,14 +2350,20 @@ def write_transcript(job, plan, tl, durs):
 def render_video(job, sj, plan, voice_files, durs):
     work, raw = job.work, job.work / "raw.mp4"
     sw, sh = video_size(raw)
-    tl = build_timeline(sj, durs)
+    tl = build_timeline_sync(sj, durs) if sj.get("sync") else build_timeline(sj, durs)
     n_out, total = tl["n_out"], tl["n_out"] / FPS
+    if sj.get("sync"):
+        report_capture_health(sj)
 
     print("  building voice track ...")
     wav = work / "voice" / "track.wav"
     build_audio_track(work, voice_files, tl, durs, wav)
     mix = work / "voice" / "mix.wav"
-    build_final_audio(wav, total, mix)
+    import avx_music
+    bed, bed_vol = avx_music.resolve(job.opt("music"), "screen", work / "music", total, job.opt("music_level") or "low")
+    if bed:
+        print(f"  music: {Path(bed).stem.replace('bed_', '')} ({job.opt('music_level') or 'low'})")
+    build_final_audio(wav, total, mix, bed, bed_vol)
     write_transcript(job, plan, tl, durs)
 
     frame_idx = tl["src"][np.clip(np.searchsorted(tl["pos"], np.arange(n_out), side="right") - 1, 0, len(tl["src"]) - 1)]
@@ -2268,7 +2387,10 @@ def render_video(job, sj, plan, voice_files, durs):
     # --- camera: zoom on actions + breathing per scene; it follows the pointer, or the address bar while typing a URL
     kf = build_camera(zoom_ev, sw, sh)
     times = [k[0] for k in kf]
-    z_zoom = np.array([camera_at(kf, times, k / FPS)[0] for k in range(n_out)])
+    if sj.get("sync"):
+        z_zoom = camera_zoom_track(ev, n_out)                       # smooth curve (no keyframe corners)
+    else:
+        z_zoom = np.array([camera_at(kf, times, k / FPS)[0] for k in range(n_out)])
     z_base = np.ones(n_out)
     edges = list(tl["outs"]) + [total]
     for i in range(len(edges) - 1):
@@ -2286,7 +2408,7 @@ def render_video(job, sj, plan, voice_files, durs):
 
     targets = build_targets(job, plan, sw, sh)
     for T in targets:
-        T["cam"], T["bw"], T["bh"] = camera_path(z_arr * T["zoom"], tx, ty, sw, sh, T["aspect"])
+        T["cam"], T["bw"], T["bh"] = camera_path(z_arr * T["zoom"], tx, ty, sw, sh, T["aspect"], cur_x, cur_y)
 
     # --- subtitles: real word timings -> pages -----------------------------------------------------------------------
     pages = []
@@ -2297,7 +2419,7 @@ def render_video(job, sj, plan, voice_files, durs):
         fits = lambda ws: tp.line_width(ws, narrow["size"], narrow["style"]) <= narrow["max_w"]
         for i, sc in enumerate(plan["scenes"]):
             words = load_words(voice_files[i], sc["say"], durs[i])
-            pages += caption_pages(words, tl["outs"][i] + LEAD, tl["atempos"][i], job.opt("caption_words") or CAPTION_WORDS, fits)
+            pages += caption_pages(words, tl["outs"][i] + tl.get("leads", [LEAD] * len(plan["scenes"]))[i], tl["atempos"][i], job.opt("caption_words") or CAPTION_WORDS, fits)
         pages.sort(key=lambda p: p["t0"])
     page_starts = [p["t0"] for p in pages]
 
@@ -2411,20 +2533,38 @@ def ensure_assets(job):
     return files
 
 
-def record_job(job, plan):
-    shutil.rmtree(job.work, ignore_errors=True)
-    job.work.mkdir(parents=True)
+def prepare_voice(job, plan):
+    """Voice FIRST (sync mode): the director needs each scene's duration and word timings to choreograph the screen."""
+    print("2/4 generating AI voice first (the screen is then performed in step with it) ...")
+    NOTIFY("🎙 Generating the voice")
+    vcfg = resolve_voice(plan, job.force_gender, job.opt("depth"))
+    files = make_voice(job.work, plan["scenes"], vcfg)
+    durs = [media_duration(f) for f in files]
+    words = [load_words(f, sc["say"], d) for f, sc, d in zip(files, plan["scenes"], durs)]
+    return {"files": files, "durs": durs, "words": words}
+
+
+def record_job(job, plan, voice=None, profile=None):
+    if voice is None:                                            # legacy flow wipes the work dir; sync flow already prepared it
+        shutil.rmtree(job.work, ignore_errors=True)
+    job.work.mkdir(parents=True, exist_ok=True)
     try:
-        with Session(assets=ensure_assets(job)) as sess:
+        with Session(assets=ensure_assets(job), profile=profile) as sess:
             rec = Recorder(sess.region, job.work / "raw.mp4")
             rec.start()
             try:
-                data = perform(sess, rec, plan)
+                if voice is not None:
+                    import avx_director
+                    data = avx_director.perform_sync(sys.modules[__name__], sess, rec, plan, voice)
+                else:
+                    data = perform(sess, rec, plan)
             finally:
                 rec.stop()
+            data["capture"] = dict(getattr(rec, "stats", {}))
         (job.work / "session.json").write_text(json.dumps(data), encoding="utf-8")
     except BaseException:
-        shutil.rmtree(job.work, ignore_errors=True)               # a failed/aborted recording is not worth keeping
+        if voice is None:
+            shutil.rmtree(job.work, ignore_errors=True)           # a failed/aborted recording is not worth keeping
         raise
     print("    session closed, browser profile deleted. Recording saved until the video is finished.")
 
@@ -2436,11 +2576,12 @@ def finish_job(job, plan):
         raise RuntimeError("No saved recording found for this video. Run 'make' (or 'queue') again.")
     sj = json.loads(sj_path.read_text(encoding="utf-8"))
     try:
-        print("2/3 generating AI voice (after the video) ...")
+        print("3/4 finishing the voice track ...")
         vcfg = resolve_voice(plan, job.force_gender, job.opt("depth"))
         voice_files = make_voice(job.work, plan["scenes"], vcfg)
         durs = [media_duration(f) for f in voice_files]
-        print("3/3 editing (speed ramps, zoom, subtitles, audio) and exporting every format ...")
+        print("4/4 editing (zoom, cursor, subtitles, audio) and exporting every format ...")
+        NOTIFY("✂️ Editing: camera, subtitles, music")
         OUT.mkdir(exist_ok=True)
         render_video(job, sj, plan, voice_files, durs)
     except BaseException:
@@ -2480,8 +2621,20 @@ def run_job(job):
     plan = validate_plan(job.plan)
     apply_plan_meta(job, plan)
     if not (job.work / "session.json").exists():
-        print("    recording the real session ...")
-        record_job(job, plan)
+        if SYNC_MODE:
+            shutil.rmtree(job.work, ignore_errors=True)
+            job.work.mkdir(parents=True)
+            profile = None
+            if job.opt("prep", True) and not os.environ.get("AUTOVIDEO_NO_PREP"):
+                import avx_prep
+                plan, profile = avx_prep.prepare(job, plan)               # rehearsal + sign-up + script revision (may rewrite the plan)
+            voice = prepare_voice(job, plan)
+            print("    recording the real session, in step with the voice ...")
+            NOTIFY("🎥 Recording the screen")
+            record_job(job, plan, voice=voice, profile=profile)
+        else:
+            print("    recording the real session ...")
+            record_job(job, plan)
     else:
         print("    found a saved recording, skipping the live session.")
     finish_job(job, plan)
@@ -2561,7 +2714,7 @@ def ai_refine_plan(plan, brief, hints):
     if not js:
         raise ValueError("the AI answer contained no JSON")
     new = json.loads(js)
-    allowed = {"goto", "click", "hover", "type", "scroll", "wait", "press", "explore", "upload", "verify"}
+    allowed = {"goto", "click", "hover", "type", "scroll", "wait", "waitfor", "press", "explore", "upload", "verify"}
     scenes = []
     for sc in new.get("scenes", []):
         say = " ".join(str(sc.get("say", "")).split())
