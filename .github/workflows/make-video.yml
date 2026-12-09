@@ -5,6 +5,9 @@ name: make-video
 on:
   workflow_dispatch:
     inputs:
+      run_id:   { required: false }
+      callback: { required: false }
+      token:    { required: false }
       payload:
         description: "encrypted job (AES-256-GCM, made by the Telegram front end)"
         required: true
@@ -82,3 +85,9 @@ jobs:
           rm -f "$RUNNER_TEMP/job.enc"
           echo "job finished with exit code $code"
           exit $code
+
+      - name: Tell EverCloud
+        if: always()
+        run: |
+          [ -n "${{ inputs.callback }}" ] && curl -s -X POST "${{ inputs.callback }}" -H "Content-Type: application/json" \
+            -d "{\"run\":${{ inputs.run_id }},\"token\":\"${{ inputs.token }}\",\"status\":\"${{ job.status == 'success' && 'done' || 'failed' }}\",\"url\":\"$RESULT_URL\",\"text\":\"Finished\"}" || true
