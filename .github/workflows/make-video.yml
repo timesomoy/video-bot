@@ -5,9 +5,6 @@ name: make-video
 on:
   workflow_dispatch:
     inputs:
-      run_id:   { required: false }
-      callback: { required: false }
-      token:    { required: false }
       payload:
         description: "encrypted job (AES-256-GCM, made by the Telegram front end)"
         required: true
@@ -27,18 +24,22 @@ jobs:
       - name: Check that all secrets are set (fails fast with a clear message)
         env:
           S_TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          S_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          S_AI_KEYS: ${{ secrets.GEMINI_API_KEY }}${{ secrets.GROQ_API_KEY }}${{ secrets.ZAI_API_KEY }}${{ secrets.OPENROUTER_API_KEY }}
           S_PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
           S_DONE_SECRET: ${{ secrets.DONE_SECRET }}
           S_DONE_URL: ${{ secrets.DONE_URL }}
         run: |
           missing=""
-          for n in TELEGRAM_BOT_TOKEN GEMINI_API_KEY PAYLOAD_KEY DONE_SECRET DONE_URL; do
+          for n in TELEGRAM_BOT_TOKEN PAYLOAD_KEY DONE_SECRET DONE_URL; do
             eval "v=\$S_$n"
             if [ -z "$v" ]; then missing="$missing $n"; fi
           done
           if [ -n "$missing" ]; then
             echo "::error title=Missing GitHub secrets::These secrets are empty or missing:$missing. Add them under Settings > Secrets and variables > Actions > Secrets (not Variables), spelled exactly like this."
+            exit 1
+          fi
+          if [ -z "$S_AI_KEYS" ]; then
+            echo "::error title=No AI key::Add at least one of GEMINI_API_KEY, GROQ_API_KEY, ZAI_API_KEY, OPENROUTER_API_KEY as a secret."
             exit 1
           fi
 
@@ -69,6 +70,17 @@ jobs:
           PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OVH_API_KEY: ${{ secrets.OVH_API_KEY }}
+          MODELSCOPE_API_KEY: ${{ secrets.MODELSCOPE_API_KEY }}
+          KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
+          REQUESTY_API_KEY: ${{ secrets.REQUESTY_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          KADO_API_KEY: ${{ secrets.KADO_API_KEY }}
+          CHEAPLLM_API_KEY: ${{ secrets.CHEAPLLM_API_KEY }}
+          GEMINI_TTS: ${{ vars.GEMINI_TTS }}
           DONE_URL: ${{ secrets.DONE_URL }}
           DONE_SECRET: ${{ secrets.DONE_SECRET }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
@@ -85,9 +97,3 @@ jobs:
           rm -f "$RUNNER_TEMP/job.enc"
           echo "job finished with exit code $code"
           exit $code
-
-      - name: Tell EverCloud
-        if: always()
-        run: |
-          [ -n "${{ inputs.callback }}" ] && curl -s -X POST "${{ inputs.callback }}" -H "Content-Type: application/json" \
-            -d "{\"run\":${{ inputs.run_id }},\"token\":\"${{ inputs.token }}\",\"status\":\"${{ job.status == 'success' && 'done' || 'failed' }}\",\"url\":\"$RESULT_URL\",\"text\":\"Finished\"}" || true
