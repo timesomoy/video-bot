@@ -1,0 +1,30 @@
+# Run by hand (Actions > check-ai-keys > Run workflow) to see which of your AI keys work. Never prints a key.
+name: check-ai-keys
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test every configured provider
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OVH_API_KEY: ${{ secrets.OVH_API_KEY }}
+          MODELSCOPE_API_KEY: ${{ secrets.MODELSCOPE_API_KEY }}
+          KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
+          REQUESTY_API_KEY: ${{ secrets.REQUESTY_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          KADO_API_KEY: ${{ secrets.KADO_API_KEY }}
+          CHEAPLLM_API_KEY: ${{ secrets.CHEAPLLM_API_KEY }}
+        run: python avx_llm.py check
