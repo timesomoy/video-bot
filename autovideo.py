@@ -69,7 +69,7 @@ except Exception:
 BROWSER_PATH = ""                 # leave empty to auto-detect Chrome, then Brave, then Edge
 PLANNER = "auto"                  # "auto" = AI editor if you set a key in .env, else built-in | "builtin" | "opencode"
 DEFAULT_GENDER = "male"          # "male" | "female"  (switch per run with --female, per script with "Voice: female")
-VOICE_RATE = "+6%"                # base speaking speed; `voice-lab` tunes it to match your reference video
+VOICE_RATE = "+2%"                # base speaking speed; `voice-lab` tunes it to match your reference video
 WORDS_PER_SEC = 2.6               # only used to decide how much spare footage to record per scene
 FPS = 30
 CAPTURE = "gdigrab"               # "gdigrab" or "ddagrab" (ffmpeg 6+, handles display scaling better)
@@ -765,7 +765,7 @@ def plan_job(job):
     if not job.plan.exists():
         built = plan_builtin(brief, hints)
         notes = repair_plan(built, hints)
-        if PLANNER in ("auto", "api") and ai_configured():
+        if PLANNER in ("auto", "api") and ai_configured() and not getattr(job, "skip_editor", False):      # (saves one LLM call per video)
             try:
                 built = ai_refine_plan(built, brief, hints)
                 notes = repair_plan(built, hints)
@@ -1575,6 +1575,7 @@ VOICES = {                     # defaults until you run `voice-lab` (it measures
     "en": {"male": "en-US-AndrewNeural", "female": "en-US-AvaNeural"},
     "bn": {"male": "bn-BD-PradeepNeural", "female": "bn-BD-NabanitaNeural"},
     "hi": {"male": "hi-IN-MadhurNeural", "female": "hi-IN-SwaraNeural"},
+    "bn_alt": {"male": "bn-IN-BashkarNeural", "female": "bn-IN-TanishaaNeural"},
 }
 VOICE_CANDIDATES = {
     "male": ["en-US-AndrewMultilingualNeural", "en-US-BrianMultilingualNeural", "en-US-AndrewNeural", "en-US-BrianNeural",
@@ -1612,9 +1613,9 @@ USE_VOICE_PROFILE = False      # True = old behaviour: use the voice `voice-lab`
 
 
 def resolve_voice(plan, force=None, depth=None):
-    """-> {"voice","rate","pitch","gender","depth"}. Priority: a voice named in the script > --male/--female (or the bot) > default.
-    `depth` (0 natural, 1 warm, 2 deep, 3 very deep) picks a naturally deep base voice, lowers its pitch and drives the
-    post-processing in avx_voice.deepen()."""
+    """-> {"voice","voices" (fallback chain),"rate","pitch","gender","depth","lang"}. Priority: a voice named in the script > --male/--female
+    (or the bot) > default. `depth` 0 natural / 1 warm / 2 deep / 3 very deep. Only English voices are ever pitch-shifted: for Bangla and
+    Hindi the voice stays natural (a shifted Bengali voice sounded robotic)."""
     import avx_voice as vv
     texts = " ".join(sc["say"] for sc in plan["scenes"])
     lang = "bn" if is_bengali(texts) else ("hi" if is_devanagari(texts) else "en")
@@ -1624,24 +1625,30 @@ def resolve_voice(plan, force=None, depth=None):
     if depth is None:
         depth = (plan.get("meta") or {}).get("depth")
     has = depth is not None and str(depth).strip() != ""
-    depth = vv.clamp_depth(depth if has else (vv.DEFAULT_DEPTH if gender == "male" else 1))
+    depth = vv.clamp_depth(depth if has else (vv.DEFAULT_DEPTH if gender == "male" else 0))
+    if lang != "en":
+        depth = min(depth, 1)
     v = (plan.get("voice") or "").strip()
+    pitch = vv.tts_pitch(depth) if lang == "en" else "+0Hz"
     if re.fullmatch(r"[a-z]{2,3}-[A-Z]{2}-\w+", v):                      # a voice named in the script
-        return {"voice": v, "rate": VOICE_RATE, "pitch": vv.tts_pitch(depth), "gender": None, "depth": depth}
-    prof = {}
+        return {"voice": v, "voices": [v], "rate": VOICE_RATE, "pitch": pitch, "gender": None, "depth": depth, "lang": lang}
     if lang == "en" and USE_VOICE_PROFILE:
         try:
             prof = json.loads(PROFILE_FILE.read_text(encoding="utf-8")).get(gender, {})
         except Exception:
             prof = {}
-    if prof:
-        return {"voice": prof.get("voice") or VOICES[lang][gender], "rate": prof.get("rate", VOICE_RATE),
-                "pitch": prof.get("pitch", "+0Hz"), "gender": gender, "depth": depth}
-    if lang == "en" and gender == "male":
-        base = {0: "en-US-AndrewNeural", 1: "en-US-ChristopherNeural", 2: "en-US-ChristopherNeural", 3: "en-US-EricNeural"}[depth]
+        if prof:
+            return {"voice": prof.get("voice") or VOICES[lang][gender], "voices": [prof.get("voice") or VOICES[lang][gender]], "rate": prof.get("rate", VOICE_RATE),
+                    "pitch": prof.get("pitch", "+0Hz"), "gender": gender, "depth": depth, "lang": lang}
+    if lang == "en":
+        chain = list(vv.DEEP_VOICES if gender == "male" else vv.FEMALE_VOICES)
+        if gender == "male" and depth == 3:
+            chain = ["en-US-EricNeural"] + chain
+    elif lang == "bn":
+        chain = [VOICES["bn"][gender], VOICES["bn_alt"][gender]]
     else:
-        base = VOICES[lang][gender]
-    return {"voice": base, "rate": VOICE_RATE, "pitch": vv.tts_pitch(depth) if lang == "en" else "+0Hz", "gender": gender, "depth": depth}
+        chain = [VOICES["hi"][gender]]
+    return {"voice": chain[0], "voices": chain, "rate": VOICE_RATE, "pitch": pitch, "gender": gender, "depth": depth, "lang": lang}
 
 
 # -- measuring a voice (numpy only) --------------------------------------------------------------------------------
@@ -1765,31 +1772,55 @@ def espeak_voice(text, wav):
 
 
 def tts_one(text, vcfg, path):
-    """edge-tts is an online service and sometimes returns no audio: retry with a growing pause, then fall back."""
+    """edge-tts is an online service and sometimes returns no audio: retry, then try the next voice of the chain, then offline voices."""
     if os.environ.get("AUTOVIDEO_FAKE_TTS"):
         return fake_tts(text, path)
+    import avx_voice as vv
+    spoken = vv.prepare_tts_text(text, vcfg.get("lang", "en"))
     last = None
-    for attempt in range(4):
-        try:
-            words = asyncio.run(_tts_stream(text, vcfg, path))
-            if path.exists() and path.stat().st_size > 1000:
-                words_path(path).write_text(json.dumps(words), encoding="utf-8")
-                return path
-        except Exception as e:
-            last = e
-        print(f"    voice attempt {attempt + 1} failed ({type(last).__name__ if last else 'empty audio'}), retrying ...")
-        time.sleep(1.5 * (attempt + 1))
+    for vi, voice in enumerate(vcfg.get("voices") or [vcfg["voice"]]):
+        cfg = dict(vcfg, voice=voice)
+        for attempt in range(3 if vi == 0 else 2):
+            try:
+                words = asyncio.run(_tts_stream(spoken, cfg, path))
+                if path.exists() and path.stat().st_size > 1000:
+                    words_path(path).write_text(json.dumps(words), encoding="utf-8")
+                    if vi:
+                        print(f"    (voice {voice} was used because {vcfg['voice']} was not available)")
+                    return path
+            except Exception as e:
+                last = e
+            print(f"    voice {voice}: attempt {attempt + 1} failed ({type(last).__name__ if last else 'empty audio'}), retrying ...")
+            time.sleep(1.2 * (attempt + 1))
+    wav = path.with_suffix(".wav")
     if os.name == "nt":
-        wav = path.with_suffix(".wav")
         print("    ! online voice unavailable, using the offline Windows voice for this scene")
         sapi_voice(text, wav)
         return wav
-    if os.name != "nt":
-        wav = path.with_suffix(".wav")
-        if espeak_voice(text, wav):
-            print("    ! online voice unavailable, using the offline espeak voice for this scene")
-            return wav
+    if espeak_voice(text, wav):
+        print("    ! online voice unavailable, using the offline espeak voice for this scene")
+        return wav
     raise RuntimeError(f"Voice generation failed: {last}")
+
+
+def natural_voice(d, scenes, vcfg, depth):
+    """The whole script performed in one take by Gemini speech (see avx_speech). None = use the classic voice."""
+    import avx_speech
+    texts = [sc["say"] for sc in scenes]
+    have = [d / f"scene_{i:02d}.natural.wav" for i in range(len(texts))]
+    if all(f.exists() for f in have):                        # resume after a failure
+        return have
+    named = re.fullmatch(r"[a-z]{2,3}-[A-Z]{2}-\w+", vcfg.get("voice") or "") and not vcfg.get("gender")
+    if named or not avx_speech.enabled():                    # a script that names a classic voice keeps it
+        return None
+    try:
+        return avx_speech.synthesize(texts, vcfg.get("lang", "en"), vcfg.get("gender") or "male", depth, d)
+    except Exception as e:
+        print(f"    ! natural voice unavailable ({str(e)[:200]}), using the classic voice")
+        NOTIFY("🔈 The natural voice is busy right now, so this video uses the classic voice")
+        for f in d.glob("*.natural.*"):
+            f.unlink()
+        return None
 
 
 def make_voice(work, scenes, vcfg):
@@ -1798,6 +1829,9 @@ def make_voice(work, scenes, vcfg):
     d.mkdir(parents=True, exist_ok=True)
     files = []
     depth = vv.clamp_depth(vcfg.get("depth", 0))
+    natural = natural_voice(d, scenes, vcfg, depth)
+    if natural:
+        return natural
     print(f"  voice: {vcfg['voice']}  rate {vcfg['rate']}  pitch {vcfg['pitch']}  depth {depth} ({vv.LEVEL_NAMES[depth]})")
     for i, sc in enumerate(scenes):
         f = d / f"scene_{i:02d}.mp3"
@@ -1808,7 +1842,7 @@ def make_voice(work, scenes, vcfg):
         elif w.exists() and w.stat().st_size > 1000:
             raw = w
         else:
-            raw = tts_one(sc["say"], vcfg, f)
+            raw = tts_one(sc["say"], dict(vcfg, rate=vv.scene_rate(vcfg["rate"], i)), f)
             time.sleep(0.5)                                  # be gentle with the online service
         if depth > 0 and not str(raw).endswith(".deep.wav"):
             out = d / f"scene_{i:02d}.deep.wav"
@@ -2544,12 +2578,34 @@ def prepare_voice(job, plan):
     return {"files": files, "durs": durs, "words": words}
 
 
+def preload_first_page(sess, plan):
+    """If the video starts by opening a website, load it BEFORE recording so the first second already shows it."""
+    scenes = plan.get("scenes") or []
+    acts = list(scenes[0].get("do", [])) if scenes else []
+    if not acts or "goto" not in acts[0]:
+        return plan
+    url = acts[0]["goto"]
+    try:
+        sess.page.goto(url if re.match(r"(?i)^https?://", url) else "https://" + url, wait_until="domcontentloaded", timeout=35000)
+        wait_loaded(sess)
+    except Exception as e:
+        print(f"    (could not preload {url[:60]}: {type(e).__name__}; it will be typed on camera instead)")
+        return plan
+    import avx_prep
+    avx_prep.dismiss_consent(sess.page)
+    out = dict(plan, scenes=[dict(s) for s in scenes])
+    out["scenes"][0]["do"] = acts[1:]
+    return out
+
+
 def record_job(job, plan, voice=None, profile=None):
     if voice is None:                                            # legacy flow wipes the work dir; sync flow already prepared it
         shutil.rmtree(job.work, ignore_errors=True)
     job.work.mkdir(parents=True, exist_ok=True)
     try:
         with Session(assets=ensure_assets(job), profile=profile) as sess:
+            if voice is not None:
+                plan = preload_first_page(sess, plan)
             rec = Recorder(sess.region, job.work / "raw.mp4")
             rec.start()
             try:
@@ -2654,7 +2710,8 @@ def load_env():
 
 
 def ai_configured():
-    return bool(os.environ.get("AUTOVIDEO_AI_KEY") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+    import avx_llm
+    return avx_llm.configured() or bool(os.environ.get("AUTOVIDEO_AI_KEY"))
 
 
 def http_json(url, body=None, headers=None, method=None, timeout=120):
@@ -2670,9 +2727,9 @@ def ai_complete(system, user, max_tokens=3500):
     provider = os.environ.get("AUTOVIDEO_AI_PROVIDER", "openai").strip().lower()
     key, model = os.environ.get("AUTOVIDEO_AI_KEY", ""), os.environ.get("AUTOVIDEO_AI_MODEL", "")
     base = os.environ.get("AUTOVIDEO_AI_BASE", "").strip()
-    if provider in ("google", "gemini") or "gemini" in base.lower() or os.environ.get("GEMINI_API_KEY"):
-        import avx_gemini                                    # native Gemini API (model names are normalised, with fallbacks)
-        return avx_gemini.complete(system, user, max_tokens=max_tokens, temperature=0.4)
+    import avx_llm                                          # the router: Groq / Z.ai / OpenRouter / OVH / ModelScope / Gemini ... with failover
+    if avx_llm.configured():
+        return avx_llm.complete(system, user, task="light", max_tokens=max_tokens, temperature=0.4)
     if provider == "anthropic":
         d = http_json((base or "https://api.anthropic.com").rstrip("/") + "/v1/messages",
                       {"model": model or "claude-sonnet-5-5", "max_tokens": max_tokens, "system": system,

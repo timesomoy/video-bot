@@ -1,0 +1,19 @@
+{
+ "title": "Website bana li? Ye 5 kaam karo",
+ "language": "english",
+ "theme": "paper",
+ "scenes": [
+  {"type":"hook","label":"hook · website bana li?","say":"You just launched your website? Congratulations! But hold on.","title":["WEBSITE","*BANA* LI?"],"sticker":"BADHAI HOI! 🎉","sticker_cue":"Congratulations",
+   "window":{"url":"your-website.com","rows":[{"kind":"banner","text":"YOUR SITE IS LIVE!","cue":"launched"}]}},
+  {"type":"stat","label":"the problem","say":"Ninety percent of people forget these five things, and nobody finds their site.","number":"90%","caption":"FORGET THESE 5 THINGS"},
+  {"type":"step","label":"no. 1 · google search console","say":"Number one: add your website to Google Search Console so Google knows you exist.","title":["GOOGLE *Search Console*"],"sub":"tell google your site exists",
+   "window":{"url":"search.google.com/search-console","tag":"FREE TOOL","rows":[{"kind":"input","label":"URL PREFIX ADD KARO","text":"https://your-website.com","button":"+ ADD","cue":"add"},{"kind":"status","text":"ADDED ✓","ok":true,"bar":100,"cue":"exist"}]}},
+  {"type":"step","label":"no. 2 · sitemap","say":"Number two: submit a sitemap, a simple map of all your pages.","title":["SITEMAP — *naksha*"],"sub":"help google find every page",
+   "window":{"url":"your-website.com/sitemap.xml","rows":[{"kind":"tree","root":"HOME","children":["BLOG","ABOUT","COURSE","CONTACT"],"cue":"map"},{"kind":"status","text":"PAGES INDEXED 4/4","ok":true,"bar":100}]}},
+  {"type":"step","label":"no. 3 · llms.txt file","say":"Number three: add an llms dot txt file, so ChatGPT, Gemini and Claude understand your site.","title":["LLMS.TXT *file*"],"sub":"for ai tools",
+   "window":{"url":"your-website.com/llms.txt","tag":"NEW","rows":[{"kind":"code","lines":["# My Website","## Pages","- /guides: detailed guides","- /about: who we are"]},{"kind":"icons","icons":[{"emoji":"✦"},{"emoji":"✺"},{"emoji":"✷"}],"cue":"ChatGPT"}]}},
+  {"type":"compare","label":"no. 4 · open graph tags","say":"Number four: add Open Graph tags, otherwise your link preview looks boring.","title":["OPEN GRAPH *tags*"],
+   "left":{"title":"WITHOUT","items":["no image","no title","plain link"]},"right":{"title":"WITH TAGS","items":["nice image","clear title","more clicks"]}},
+  {"type":"recap","label":"recap","say":"That is the whole checklist. Do these five today and follow for more.","title":["FULL *CHECKLIST*"],"items":["Google Search Console","Sitemap","llms.txt file","Open Graph tags","Bing Webmaster Tools"],"cta":"LINK IN BIO","link":"short.link/checklist"}
+ ]
+}

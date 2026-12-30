@@ -167,9 +167,9 @@ Rules:
 0b. Say the EXACT words that are on the screen (button names, headings, menu items) in the narration: the cursor moves to those words and underlines them while they are spoken. Name what each control does.
 1. Scene 1 opens the website. At most 3 actions per scene, in the same order as the narration.
 2. Use only real, public pages. If you are not sure a button exists, use Look around instead of Click. Single-screen pages cannot scroll: do not use Scroll there.
-3. Narration: energetic, confident tech-tips reel, strong hook in the first scene, present tense, short punchy sentences, 8-20 words per scene, no emojis, do not read URLs aloud, no claims the video cannot show.
+3. NARRATION MUST SOUND LIKE A PERSON TALKING, not like text being read: contractions (it's, you'll, don't), short sentences of 6-14 words mixed with a few longer ones, an occasional question to the viewer ("Ever wondered why?"), commas where a speaker would breathe, "and", "so", "now", "here's the cool part" as connectors. Strong hook in scene 1, present tense, no emojis, no URLs read aloud, numbers as a person would say them ("about six thousand stars"), no claims the video cannot show. 10-22 words per scene.
 4. Total about <<SECONDS>> seconds = <<SCENES>> scenes. The last scene is a call to action with an empty left part (start the line with ||).
-5. Narration language: <<LANGUAGE>>. If it is not English, write only the part after || in that language (and add the line "Language: Bangla" at the top for Bangla).
+5. Narration language: <<LANGUAGE>>. If it is not English, write the part after || ONLY in that language's own script (Bangla: Bengali script; Hindi: Devanagari), NEVER in Latin letters ("Banglish"/"Hinglish" cannot be read by the voice). Write every English or tech word as it is SPOKEN in that script (for example ওয়েবসাইট, গুগল, গিটহাব). Natural spoken style (not bookish), short sentences. Add the line "Language: Bangla" at the top for Bangla.
 """
 
 
@@ -218,15 +218,45 @@ def script_ok(text):
     return bool(re.search(r"(?im)^\s*video\s*:", text or "")) and len(scenes) >= 2
 
 
+def lang_code(language):
+    l = (language or "en").lower()
+    return "bn" if l.startswith(("bangla", "bengali", "bn")) else "hi" if l.startswith(("hindi", "hinglish", "hi")) else "en"
+
+
+def routed(task, language, max_tokens=2500):
+    """Default text generator: the provider router (Groq, Z.ai, OpenRouter ... and Gemini), not Gemini alone."""
+    import avx_llm
+    code = lang_code(language)
+    return lambda system, user, **kw: avx_llm.complete(system, user, task=task, lang=code, max_tokens=kw.get("max_tokens", max_tokens), temperature=kw.get("temperature", 0.7))
+
+
+def script_language_problem(script, language):
+    """Bangla/Hindi narration written in Latin letters ("Banglish") cannot be read by any voice: detect it."""
+    code = lang_code(language)
+    if code == "en":
+        return None
+    said = " ".join(l.split("||", 1)[1] for l in script.splitlines() if "||" in l)
+    letters = [c for c in said if c.isalpha()]
+    lo, hi, name = ("\u0980", "\u09ff", "Bengali") if code == "bn" else ("\u0900", "\u097f", "Devanagari")
+    if letters and sum(lo <= c <= hi for c in letters) / len(letters) < 0.7:
+        return f"the narration after || must be written in {name} script, not in Latin letters"
+    return None
+
+
 def generate_script(idea, style="", language="English", seconds=40, uploads=0, complete_fn=None):
-    complete_fn = complete_fn or complete
+    complete_fn = complete_fn or routed("heavy", language)
     system = build_system(style, language, seconds, uploads)
-    user = f"Write the script for this video idea:\n{idea.strip()[:1200]}"
+    user = f"Write the script for this video idea:\n{idea.strip()[:4200]}"
     last = ""
-    for attempt in range(2):
-        raw = complete_fn(system, user if attempt == 0 else user + "\n\nYour last answer did not follow the format. Output ONLY the script lines.")
+    why = "it did not follow the format"
+    for attempt in range(3):
+        raw = complete_fn(system, user if attempt == 0 else user + f"\n\nYour last answer was rejected: {why}. Output ONLY the script lines.")
         last = clean_script(raw)
-        if script_ok(last):
+        if not script_ok(last):
+            why = "it did not follow the format"
+            continue
+        why = script_language_problem(last, language)
+        if not why:
             return last
     raise GeminiError("the generated script was not in the expected format:\n" + last[:300])
 
@@ -242,7 +272,7 @@ Output ONLY the corrected script."""
 
 
 def revise_script(script, report, idea="", style="", language="English", seconds=40, uploads=0, complete_fn=None):
-    complete_fn = complete_fn or complete
+    complete_fn = complete_fn or routed("heavy", language)
     system = build_system(style, language, seconds, uploads) + "\n" + REVISION_RULES
     user = f"Original idea: {idea.strip()[:600] or '(see script)'}\n\nCURRENT SCRIPT:\n{script}\n\nPREP REPORT:\n{report}"
     last = ""

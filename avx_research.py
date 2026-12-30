@@ -200,13 +200,83 @@ def pick(cands, genre, kind, avoid, complete_fn=None, notify=print):
     return c
 
 
-def make_idea(c, kind):
+def make_idea(c, kind, notes=""):
     base = f"{c['title']}. {c['summary']}".strip()
     angle = f" Angle for the video: {c['angle']}" if c.get("angle") else ""
+    extra = f"\n\nSOURCE NOTES (facts you may use; do not invent other numbers or claims):\n{notes}" if notes else ""
     if kind == "animation":
-        return f"Explain this to a general audience in a short animated explainer: {base} (source: {c['url']}).{angle}"
+        return f"Explain this to a general audience in a short animated explainer: {base} (source: {c['url']}).{angle}{extra}"
     return (f"Make a screen demo video about: {base}. The video MUST start by opening {c['url']} and then explore what is really on that page "
-            f"(scroll to the important parts, point at the key features, show how it is used).{angle}")
+            f"(scroll to the important parts, point at the key features, show how it is used).{angle}{extra}")
+
+
+def pick_ranked(cands, genre, kind, avoid, complete_fn=None, notify=print, n=5):
+    """The chosen topic first, then the other fresh candidates (used one after another when a site blocks the robot)."""
+    first = pick(cands, genre, kind, avoid, complete_fn, notify)
+    rest = [dict(c, angle="") for c in cands if not is_avoided(c, avoid) and c["url"] != first["url"]]
+    if kind == "screen":                                          # easy-to-demo pages first
+        rest.sort(key=lambda c: 0 if re.search(r"github\.com|huggingface\.co", c["url"]) else 1)
+    return [first] + rest[:n - 1]
+
+
+def research_ranked(genre, avoid, kind, complete_fn=None, search_fn=None, notify=print, fetchers=None):
+    cands = gather(genre, fetchers, notify)
+    if genre.get("custom") and search_fn and len(cands) < 5:
+        try:
+            cands += [c for c in search_candidates(genre, avoid, search_fn) if c["url"]]
+        except Exception as e:
+            notify(f"(search grounding unavailable: {type(e).__name__})")
+    return pick_ranked(cands, genre, kind, avoid, complete_fn, notify)
+
+
+# ----- source notes: real facts for the script/storyboard (so the AI does not guess) ---------------------------------------
+def strip_markdown(t):
+    t = re.sub(r"(?s)^---.*?---\s*", "", t or "")                          # yaml front matter (Hugging Face cards)
+    t = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", t)                               # images / badges
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)                         # links -> text
+    t = re.sub(r"```.*?```", lambda m: " ".join(m.group(0).split()[:25]), t, flags=re.S)
+    t = re.sub(r"^#{1,6}\s*", "", t, flags=re.M)
+    t = re.sub(r"[*_`>|]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def html_to_text(h):
+    import html as _h
+    h = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header).*?</\1>", " ", h or "")
+    h = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</h\d>", ". ", h)
+    return re.sub(r"\s+", " ", _h.unescape(re.sub(r"<[^>]+>", " ", h))).strip()
+
+
+def fetch_notes(c, getter=None, limit=2400):
+    """Facts about the chosen item: GitHub repo meta + README, Hugging Face model card, or the page's own text. Failures give ''."""
+    import os
+    get = getter or _get
+    url = c.get("url", "")
+    try:
+        m = re.match(r"https://github\.com/([^/]+)/([^/#?]+)", url)
+        if m:
+            h = {"Accept": "application/vnd.github+json"}
+            tok = os.environ.get("GH_API_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            if tok:
+                h["Authorization"] = f"Bearer {tok}"
+            meta = json.loads(get(f"https://api.github.com/repos/{m.group(1)}/{m.group(2)}", h))
+            lic = (meta.get("license") or {}).get("spdx_id")
+            head = (f"Repository {meta.get('full_name')}: {meta.get('description')}. Stars {meta.get('stargazers_count')}, forks {meta.get('forks_count')}, "
+                    f"language {meta.get('language')}, license {lic}, topics {', '.join(meta.get('topics') or [])}, created {str(meta.get('created_at'))[:10]}, last push {str(meta.get('pushed_at'))[:10]}.")
+            try:
+                rd = get(f"https://api.github.com/repos/{m.group(1)}/{m.group(2)}/readme", {**h, "Accept": "application/vnd.github.raw+json"})
+            except Exception:
+                rd = ""
+            return (head + "\nREADME: " + strip_markdown(rd))[:limit]
+        m = re.match(r"https://huggingface\.co/([^/]+/[^/#?]+)", url)
+        if m:
+            card = get(f"https://huggingface.co/{m.group(1)}/raw/main/README.md")
+            return (f"Model {m.group(1)}. " + strip_markdown(card))[:limit]
+        txt = html_to_text(get(url))
+        return txt[:limit] if len(txt) > 200 else ""
+    except Exception:
+        return ""
 
 
 def research(genre, avoid, kind, complete_fn=None, search_fn=None, notify=print, fetchers=None):

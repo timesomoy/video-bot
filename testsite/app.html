@@ -1,0 +1,21 @@
+<!doctype html><html><head><meta charset="utf-8"><title>PhotoCut</title>
+<style>body{font-family:sans-serif;margin:0;background:#f4f6fb}header{padding:20px 40px;background:#6b3fd1;color:#fff;font-size:26px;display:flex;justify-content:space-between}
+header a{color:#fff;font-size:18px}main{padding:40px}h1{font-size:44px;margin:0 0 10px}p.lead{font-size:22px;color:#445}
+.drop{margin-top:26px;border:3px dashed #6b3fd1;padding:50px;border-radius:16px;font-size:24px;text-align:center;background:#fff;cursor:pointer;width:620px}
+input{font-size:20px;padding:12px;width:380px;margin:6px 0;display:block}button,.btn{font-size:20px;padding:12px 26px;border:0;border-radius:10px;background:#6b3fd1;color:#fff;cursor:pointer;text-decoration:none;display:inline-block}
+#result{margin-top:20px;font-size:22px}img{max-width:280px;margin-top:12px}.tall{height:1500px}</style></head><body>
+<header><span>PhotoCut</span><span><a href="#" id="lo" style="display:none" onclick="localStorage.removeItem('user');location.reload()">Log out</a></span></header>
+<main>
+<div id="wall" style="display:none"><h1>Sign up to continue</h1><p class="lead">Create a free account to remove backgrounds.</p>
+<input id="em" type="email" placeholder="Email address"><input id="pw" type="password" placeholder="Password">
+<button id="go" onclick="document.getElementById('wall').innerHTML='<h1>Check your email</h1><p class=lead>We sent a confirmation link. Please verify your email to continue.</p>'">Create account</button></div>
+<div id="app" style="display:none"><h1>Remove backgrounds instantly</h1><p class="lead">Upload a photo and get a transparent PNG in seconds. No design skills needed.</p>
+<div class="drop" id="drop" onclick="document.getElementById('file').click()">Upload photo<input id="file" type="file" accept="image/*" style="display:none"></div>
+<div id="result"></div><img id="prev" style="display:none"><div class="tall"></div></div></main>
+<script>
+if (localStorage.getItem('user')) { document.getElementById('app').style.display='block'; document.getElementById('lo').style.display='inline'; } else { document.getElementById('wall').style.display='block'; }
+document.getElementById('file').addEventListener('change', e => { const f = e.target.files[0]; if (!f) return;
+  const r = new FileReader(); r.onload = () => { const i = document.getElementById('prev'); i.src = r.result; i.style.display = 'block';
+    document.getElementById('result').textContent = 'Processing your photo...';
+    setTimeout(() => { document.getElementById('result').innerHTML = 'Done! <button class="btn" id="dl">Download result</button>'; }, 1500); }; r.readAsDataURL(f); });
+</script></body></html>

@@ -31,6 +31,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+BUILD = "7.0"                                                          # shown under every finished video
 JOB_TIMEOUT = int(os.environ.get("AUTOVIDEO_JOB_TIMEOUT", "1500"))        # seconds
 SCREEN = os.environ.get("AUTOVIDEO_SCREEN", "1280x720x24")      # 720p: lighter for the machine (smoother capture) and larger text in the final window
 IMG_OK = {".jpg", ".jpeg", ".png", ".webp"}
@@ -38,9 +39,10 @@ IMG_OK = {".jpg", ".jpeg", ".png", ".webp"}
 
 def redact(text):
     t = str(text)
-    for k in ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AUTOVIDEO_AI_KEY", "GITHUB_TOKEN"):
+    names = ["TELEGRAM_BOT_TOKEN", "AUTOVIDEO_AI_KEY", "GITHUB_TOKEN"] + [k for k in os.environ if k.endswith(("_API_KEY", "_TOKEN"))]
+    for k in names:
         v = os.environ.get(k)
-        if v:
+        if v and len(v) > 7:
             t = t.replace(v, "***")
     return re.sub(r"\b\d{8,10}:[A-Za-z0-9_\-]{30,}\b", "***", t)
 
@@ -200,7 +202,14 @@ def run_animated_explainer(av, payload, opts, text, status, sb):
     import avx_safety
     if avx_safety.SECRETISH.search(text) or len(text) > 4000:
         raise RuntimeError("That text looks like it contains a key/password/card number, or is too long.")
+    urls = avx_motion.urls_in(text)
+    if urls and "SOURCE NOTES" not in text:
+        import avx_research
+        notes = avx_research.fetch_notes({"url": urls[0], "title": "", "summary": ""})
+        if notes:
+            text += "\n\nSOURCE NOTES (facts you may use; do not invent other numbers or claims):\n" + notes
     job = av.Job("video", brief_text="")
+    av.NOTIFY = status.stage
     job.set_options({"outputs": ["vertical"], "music": opts.get("music"), "music_level": opts.get("music_level")})
     sbjson = None
     if text.lstrip().startswith("{"):
@@ -214,10 +223,12 @@ def run_animated_explainer(av, payload, opts, text, status, sb):
 
 @kind("screen")
 def run_screen_demo(av, payload, opts, text, status, sb):
+    generated = False
     import avx_gemini
+    import avx_llm
     import avx_safety
-    if payload.get("mode", "script") == "idea" or (avx_gemini.configured() and not avx_gemini.looks_like_script(text) and text):
-        if avx_gemini.configured():
+    if payload.get("mode", "script") == "idea" or (avx_llm.configured() and not avx_gemini.looks_like_script(text) and text):
+        if avx_llm.configured():
             status.stage("Writing the script")
             try:
                 text = avx_gemini.generate_script(text, style=opts.get("video_type", ""), language=opts.get("language") or "English",
@@ -225,12 +236,14 @@ def run_screen_demo(av, payload, opts, text, status, sb):
             except Exception as e:
                 raise RuntimeError("Gemini could not write the script: " + redact(e)[:300])
             payload["_script_text"] = text
+            generated = True
         elif not avx_gemini.looks_like_script(text):
             raise RuntimeError("That looks like an idea, but no Gemini key is configured in the back end. Send a full script instead, or ask the admin to add GEMINI_API_KEY.")
     problems = avx_safety.validate_script(text)
     if problems:
         raise RuntimeError("I can't run that script:\n- " + "\n- ".join(problems))
     job = av.Job("video", brief_text=text)
+    job.skip_editor = generated
     job.idea = payload.get("text", "")
     av.NOTIFY = status.stage                                         # rehearsal progress -> the one status message
     job.force_gender = (opts.get("gender") or "").lower() or None
@@ -246,6 +259,7 @@ def run_screen_demo(av, payload, opts, text, status, sb):
 def run_payload(payload, send=True):
     import autovideo as av
     import avx_gemini
+    import avx_llm
     av.load_env()
     opts = dict(payload.get("options") or {})
     started = time.time()
@@ -266,22 +280,48 @@ def run_payload(payload, send=True):
         if hasattr(signal, "SIGALRM"):
             signal.signal(signal.SIGALRM, on_alarm)
             signal.alarm(JOB_TIMEOUT)
-        topic = None
+        topic, blocked = None, []
         try:
+            import avx_prep
             text = (payload.get("text") or "").strip()
             k = opts.get("kind") or "screen"
+            ranked, job = None, None
             if payload.get("mode") == "auto":                             # ---- topic button: research something new first
                 import avx_research
                 g = avx_research.resolve_genre(payload.get("genre"))
                 status.stage(f"Researching: {g.get('label', 'new topics')}")
-                search_fn = avx_gemini.search if (g.get("custom") and avx_gemini.configured()) else None
-                complete_fn = avx_gemini.complete if avx_gemini.configured() else None
-                topic, text = avx_research.research(g, payload.get("avoid") or [], k, complete_fn, search_fn, notify=lambda m: print("  ", m))
-                payload["text"] = text
-                payload["mode"] = "idea"
-                status.stage("Topic: " + topic["title"][:70])
+                search_fn = avx_gemini.search if (g.get("custom") and avx_gemini.configured()) else None      # grounded search is Gemini-only
+                complete_fn = (lambda s, u: avx_llm.complete(s, u, task="light", max_tokens=700, temperature=0.3)) if avx_llm.configured() else None
+                ranked = avx_research.research_ranked(g, payload.get("avoid") or [], k, complete_fn, search_fn, notify=lambda m: print("  ", m))
             runner = KIND_RUNNERS.get(k) or KIND_RUNNERS["screen"]
-            job = runner(av, payload, opts, text, status, sb)
+            for cand in (ranked[:4] if ranked else [None]):
+                if cand is not None:
+                    if any(av.domain_of(cand["url"]) == b.domain for b in blocked):
+                        continue                                          # same site as one that already blocked us
+                    topic = cand
+                    status.stage("Topic: " + cand["title"][:70])
+                    notes = avx_research.fetch_notes(cand)
+                    text = avx_research.make_idea(cand, k, notes)
+                    payload["text"], payload["mode"] = text, "idea"
+                    payload.pop("_script_text", None)
+                try:
+                    job = runner(av, payload, opts, text, status, sb)
+                    break
+                except avx_prep.SiteBlocked as e:
+                    blocked.append(e)
+                    if cand is None:
+                        raise                                              # a prompt written by the member: tell them (with a preview)
+                    status.stage(f"{e.domain} blocks the robot, trying another topic")
+            if job is None and ranked and blocked and k == "screen" and avx_llm.configured():
+                cand = ranked[0]                                       # last resort: no website needed
+                topic = cand
+                status.stage("Websites are blocked, making an animated video instead")
+                text = avx_research.make_idea(cand, "animation", avx_research.fetch_notes(cand))
+                payload["text"], payload["mode"] = text, "idea"
+                payload.pop("_script_text", None)
+                job = KIND_RUNNERS["animation"](av, payload, dict(opts, kind="animation"), text, status, sb)
+            if job is None:
+                raise blocked[0] if blocked else RuntimeError("no usable topic was found")
             status.stage("Sending the video")
             # deliver
             files = [p for p in job.outs.values() if p.exists()]
@@ -311,12 +351,35 @@ def run_payload(payload, send=True):
                 post_covered(av, (payload.get("genre") or {}).get("key", ""), topic["title"], topic["url"])
             ver = os.environ.get("AVX_VERSION", "")[:7]
             m, sec = divmod(int(time.time() - started), 60)
-            status.finish(f"✅ Ready in {m}m {sec:02d}s" + (f"  ·  v{ver}" if ver else "") + "\n🧹 This session was deleted.")
+            status.finish(f"✅ Ready in {m}m {sec:02d}s" + f"  ·  build {BUILD}" + (f" ({ver})" if ver else "") + "\n🧹 This session was deleted.")
             return True
         except BaseException as e:
+            import avx_prep
+            if isinstance(e, avx_prep.SiteBlocked):                       # not an error of ours: a notice with a small preview, no video, quota refunded
+                payload["_refund"] = True
+                auto = payload.get("mode") in ("idea",) and bool(payload.get("genre"))
+                if auto:
+                    doms = ", ".join(dict.fromkeys(b.domain for b in blocked)) or e.domain
+                    note = (f"🚫 The topics I found are on websites that block automated browsers ({doms}).\nTry 🔥 Auto topic again in a few minutes, pick another genre, "
+                            "or switch Settings → Video kind → Animated explainer (it needs no website).")
+                else:
+                    note = (f"🚫 {e.domain} blocks automated browsers ({e.reason}).\nI did not make a video, and this one does not count against your daily limit.\n"
+                            "Send another website or tool for the same idea, or switch Settings → Video kind → Animated explainer (no website needed).")
+                pv = e.preview if (e.preview and Path(e.preview).exists()) else None
+                if pv and status.live:
+                    try:
+                        av.tg_call("sendPhoto", {"chat_id": payload["chat_id"], "caption": "What the robot saw: " + e.domain,
+                                                 **({"message_thread_id": payload["thread_id"]} if payload.get("thread_id") else {})},
+                                   files={"photo": (Path(pv).name, Path(pv).read_bytes(), "image/jpeg")})
+                    except Exception as ex2:
+                        print("  (preview not sent:", redact(ex2)[:100], ")")
+                status.finish(note, ok=False)
+                print("HANDLED: site blocked -", e)
+                return True
             msg = redact(e)
             print("JOB FAILED:", msg)
-            status.finish("❌ " + msg[:900] + "\n🧹 Session closed and deleted.", ok=False)
+            payload["_refund"] = True
+            status.finish("❌ " + msg[:900] + "\n🧹 Session closed and deleted. This one does not count against your daily limit.", ok=False)
             return False
         finally:
             if hasattr(signal, "SIGALRM"):
@@ -339,7 +402,7 @@ def cmd_job(path, encrypted=False):
     ok = run_payload(payload)
     if payload.get("uid") and os.environ.get("DONE_URL") and os.environ.get("DONE_SECRET"):
         try:                                                # tell the front end this member's job is over (frees their slot)
-            req = urllib.request.Request(os.environ["DONE_URL"], data=json.dumps({"uid": payload["uid"]}).encode(), method="POST",
+            req = urllib.request.Request(os.environ["DONE_URL"], data=json.dumps({"uid": payload["uid"], "refund": bool(payload.get("_refund")) or not ok}).encode(), method="POST",
                                          headers={"content-type": "application/json", "x-done-secret": os.environ["DONE_SECRET"],
                                                   "user-agent": "videobot-runner/1.0 (+github-actions)"})   # Python's default UA is often blocked by Cloudflare (error 1010)
             urllib.request.urlopen(req, timeout=20).read()

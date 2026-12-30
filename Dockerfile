@@ -3,7 +3,7 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3 python3-pip python3-venv xvfb openbox ffmpeg espeak-ng wget gnupg ca-certificates \
+      python3 python3-pip python3-venv xvfb openbox ffmpeg espeak-ng libx11-6 libxtst6 wget gnupg ca-certificates \
       fonts-noto-core fonts-noto-color-emoji fonts-liberation fonts-dejavu-core \
     && wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
     && apt-get install -y /tmp/chrome.deb || apt-get install -y chromium \

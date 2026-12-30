@@ -37,7 +37,7 @@ export const DEFAULT_GENRES = [
   { key: "cool-tool", label: "🌐 New websites & tools", desc: "new free websites and web tools worth showing" },
 ];
 export const DEFAULTS = {
-  kind: "screen", language: "auto", template: "clean-light", theme: "paper", depth: 2, gender: "male", outputs: ["vertical", "instagram"], captions: "auto",
+  kind: "screen", language: "auto", template: "clean-light", theme: "paper", depth: 1, gender: "male", outputs: ["vertical", "instagram"], captions: "auto",
   frame: "auto", music: "auto", music_level: "low", video_type: "", extras: [], genre: "",
 };
 const SLOT_SECONDS = 1800;
@@ -530,7 +530,13 @@ export function createBot({ env, store, tg, github, activeRuns = async () => nul
       if (update.message) return onMessage(update.message);
       if (update.callback_query) return onCallback(update.callback_query);
     },
-    async done(uid) { const u = await store.get(Number(uid)); if (u) { u.active_until = 0; await store.put(u); } },
+    async done(uid, refund = false) {
+      const u = await store.get(Number(uid));
+      if (!u) return;
+      u.active_until = 0;
+      if (refund && u.used > 0 && u.day === today(now())) u.used -= 1;            // no video delivered: it does not count against the daily limit
+      await store.put(u);
+    },
     async covered(genre, title, url) { if (genre && title && url) await store.coveredAdd(String(genre).slice(0, 40), title, url); },
   };
 }
@@ -580,8 +586,8 @@ export default {
     const authed = request.headers.get("x-done-secret") === env.DONE_SECRET && !!env.DONE_SECRET;
     if (url.pathname === "/done" && request.method === "POST") {
       if (!authed) return new Response("forbidden", { status: 403 });
-      const { uid } = await request.json();
-      await bot.done(uid);
+      const { uid, refund } = await request.json();
+      await bot.done(uid, !!refund);
       return new Response("ok");
     }
     if (url.pathname === "/covered" && request.method === "POST") {

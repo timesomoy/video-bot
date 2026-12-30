@@ -17,6 +17,7 @@ position queries and a click-through (pointer-events: none) underline overlay th
 import re
 import time
 import random
+from pathlib import Path
 
 STOP = set("""the a an and or of to in on at for with your you it its this that these those is are be can will just then now from by
 as we our us they them their here there into out up down over under more most very also so if but not no yes what when where why
@@ -183,6 +184,18 @@ class Director:
         except Exception:
             return False
 
+    def guard(self):
+        """Never record a block/captcha wall: if the page in front of the robot is one, stop right now (the job then falls back)."""
+        import tempfile
+        import avx_prep
+        try:
+            bad = [b for b in avx_prep.detect_blockers(self.sess.page) if ("captcha" in b or "refuses" in b or "parked" in b)]
+        except Exception:
+            return
+        if bad:
+            pv = avx_prep.grab_preview(self.sess.page, Path(tempfile.gettempdir()) / "avx_blocked_live.jpg")
+            raise avx_prep.SiteBlocked(self.av.domain_of(self.sess.page.url) or "the website", "; ".join(bad), pv)
+
     def clear(self):
         try:
             self.sess.page.evaluate(CLEAR_JS)
@@ -227,6 +240,7 @@ class Director:
         for a in pre:
             self.run_action(a)
         sess.nav_hook = None
+        self.guard()
         v0 = voice_at.get("t") or (rec.clock() + (0.25 if pre else lead))
         v0 = max(v0, starts_floor)
         sess.mark("hold")
@@ -251,6 +265,7 @@ class Director:
                 done += 1
                 next_ok = rec.clock() + 1.0
         self.fill_until(v0 + D + av.TAIL, activity=True)
+        self.guard()                                                  # a click may have led to a challenge page: stop, do not record it
         self.clear()
         self.last_voice_end = v0 + D
         return v0

@@ -24,10 +24,15 @@ import urllib.request
 from pathlib import Path
 
 CAPTCHA_FRAMES = re.compile(r"challenges\.cloudflare\.com|google\.com/recaptcha|hcaptcha\.com|arkoselabs|funcaptcha|geetest", re.I)
-CAPTCHA_TEXT = re.compile(r"verify you are human|are you (?:a )?human|i'?m not a robot|captcha|just a moment|checking your browser|"
-                          r"attention required|press (?:&|and) hold|unusual traffic|security check", re.I)
-BLOCK_TEXT = re.compile(r"access denied|forbidden|request blocked|you have been blocked|not available in your (?:country|region)|"
-                        r"error 1020|error 1015|error 1010", re.I)
+CAPTCHA_TEXT = re.compile(r"verify you are human|are you (?:a )?human|are you a robot|i'?m not a robot|just a moment|checking your browser|"
+                          r"attention required|press (?:&|and) hold|unusual traffic|security check|verifying you are human|"
+                          r"enable javascript and cookies to continue|pardon our interruption|confirm you are a human", re.I)
+BLOCK_TEXT = re.compile(r"access denied|access to this page has been denied|forbidden|request blocked|you have been blocked|sorry, you have been blocked|"
+                        r"not available in your (?:country|region)|error 1020|error 1015|error 1010|error 1006|why have i been blocked|"
+                        r"the request could not be satisfied|automated (?:access|queries|requests)|bot(?:s)? (?:are|is) not allowed|"
+                        r"unusual activity from your|your ip (?:address )?(?:has been|is) (?:blocked|banned)|403 forbidden|reference #[0-9a-f.]+|"
+                        r"you don'?t have permission to access|blocked by network security|whoa there,? pardner|unsupported (?:web ?)?browser|"
+                        r"(?:your )?browser is not supported|too many requests|temporarily (?:blocked|restricted)|suspected (?:bot|automated)|please complete the security check", re.I)
 PARKED_TEXT = re.compile(r"this domain (?:is|may be) for sale|buy this domain|domain is parked|parked (?:free|domain)|hugedomains|sedo\.com", re.I)
 LOGIN_WALL = re.compile(r"(?:sign ?in|log ?in|sign ?up|create (?:an )?account|register) (?:to|for|first|required)|"
                         r"you (?:must|need to|have to) (?:be )?(?:log|sign)|please (?:log|sign) ?in", re.I)
@@ -56,6 +61,27 @@ FORM_JS = r"""() => { const vis = e => { const r = e.getBoundingClientRect(); co
 
 class PrepError(RuntimeError):
     """The site cannot be used for this video at all (blocked, captcha on the first page, unreachable ...)."""
+
+
+class SiteBlocked(PrepError):
+    """A website refuses the robot (captcha / access denied / parked). .preview = a small screenshot of what the robot saw."""
+
+    def __init__(self, domain, reason, preview=None):
+        super().__init__(f"{domain} blocks automated browsers: {reason}")
+        self.domain, self.reason, self.preview = domain, reason, preview
+
+
+def grab_preview(page, path):
+    """Small JPEG of the page exactly as the robot sees it (for the notice to the member)."""
+    try:
+        page.screenshot(path=str(path), type="jpeg", quality=62)
+        from PIL import Image
+        im = Image.open(path).convert("RGB")
+        im.thumbnail((720, 720))
+        im.save(path, "JPEG", quality=70)
+        return Path(path)
+    except Exception:
+        return None
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -124,7 +150,8 @@ def snapshot(page):
 
 
 def detect_blockers(page, status=None):
-    """List of short blocker strings for the page as it is now."""
+    """List of short blocker strings for the page as it is now. A challenge/block page is short and says so in plain words; a long normal page
+    that merely mentions the word "captcha" is NOT a blocker."""
     out = []
     try:
         body = page.evaluate(BODY_JS)
@@ -132,12 +159,13 @@ def detect_blockers(page, status=None):
         title = page.title()
     except Exception:
         return ["the page did not load"]
-    blob = f"{title}\n{body}"
-    if CAPTCHA_FRAMES.search(frames) and CAPTCHA_TEXT.search(blob) or re.search(r"just a moment|verify you are human|press (?:&|and) hold", blob, re.I):
+    short = len(body.strip()) < 3500
+    head = f"{title}\n{body[:700]}"
+    if (short and CAPTCHA_FRAMES.search(frames)) or (short and CAPTCHA_TEXT.search(head)):
         out.append("a human-verification (captcha) challenge is shown")
-    if status and status >= 400 or BLOCK_TEXT.search(blob):
+    if (status and status >= 400) or BLOCK_TEXT.search(head) and short:
         out.append(f"the site refuses automated access (HTTP {status or 'blocked'})")
-    if PARKED_TEXT.search(blob) or (len(body.strip()) < 60 and not out):
+    if PARKED_TEXT.search(body[:1500]) or (len(body.strip()) < 60 and not out):
         out.append("the page is empty or a parked/for-sale domain")
     if LOGIN_WALL.search(body[:2500]):
         out.append("the page asks to sign in / sign up first")
@@ -433,7 +461,7 @@ def _dry_action(sess, a, mailbox_state, domain, report):
                 bl = detect_blockers(page)
                 if bl:
                     rep["blockers"] = bl
-                    if any("captcha" in b for b in bl):
+                    if any("captcha" in b or "refuses" in b for b in bl):
                         rep.update(ok=False, note="; ".join(bl))
                 rep["url"] = page.url
         elif "hover" in a:
@@ -524,7 +552,7 @@ def uses_signup(plan):
     return any(("{email}" in json.dumps(a) or "{password}" in json.dumps(a) or "verify" in a) for sc in plan["scenes"] for a in sc.get("do", []))
 
 
-def rehearse(av, plan, assets, accounts, profile, signup_scripted):
+def rehearse(av, plan, assets, accounts, profile, signup_scripted, shot_path=None):
     """-> report dict. Uses one throw-away Chrome session (kept profile) so the recording can reuse cookies."""
     report = {"ok": True, "fatal": None, "issues": [], "scenes": [], "pages": {}, "account": None, "notes": []}
     first_url = next((a["goto"] for sc in plan["scenes"] for a in sc.get("do", []) if "goto" in a), None)
@@ -540,6 +568,9 @@ def rehearse(av, plan, assets, accounts, profile, signup_scripted):
                     continue
                 r = _dry_action(sess, a, state, domain, report)
                 srep["results"].append(r)
+                if "goto" in a and not r["ok"] and shot_path and not report.get("preview"):
+                    pv = grab_preview(sess.page, shot_path)
+                    report["preview"] = str(pv) if pv else None
                 if "url" in r:
                     report["pages"][r["url"]] = {"title": r.get("title", ""), "texts": snapshot(sess.page)[:30]}
                 if "goto" in a and r["ok"] and not signup_scripted and domain and not report["account"] and not state.get("auth_tried"):
@@ -581,6 +612,7 @@ def rehearse(av, plan, assets, accounts, profile, signup_scripted):
     first = next((r for s in report["scenes"] for r in s["results"] if "goto" in r["action"]), None)
     if first and not first["ok"]:
         report["fatal"] = first.get("note") or "the first page cannot be used"
+        report["fatal_domain"] = domain
     report["ok"] = not report["issues"]
     return report
 
@@ -663,12 +695,14 @@ def prepare(job, plan, max_rewrites=2):
         shutil.rmtree(profile, ignore_errors=True) if profile else None
         profile = Path(tempfile.mkdtemp(prefix="avx_prep_profile_"))
         av.NOTIFY(f"🔎 Rehearsal {rnd + 1}: checking every page, button and upload before recording ...")
-        report = rehearse(av, plan, assets, accounts, profile, signup)
+        report = rehearse(av, plan, assets, accounts, profile, signup, shot_path=job.work / "blocked.jpg")
         (job.work / "prep_report.json").write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
         print("  prep report:\n    " + report_text(report).replace("\n", "\n    "))
         if report["ok"]:
             break
-        if rnd < max_rewrites and avx_gemini.configured():
+        if report["fatal"]:                                       # the very first page is unusable: stop at once (no pretending, no blabbering)
+            break
+        if rnd < max_rewrites and __import__("avx_llm").configured():
             av.NOTIFY(f"🛠 Found {len(report['issues'])} problem(s); asking the script writer to rewrite the script around what works ...")
             try:
                 new_text = avx_gemini.revise_script(plan_to_script(plan), report_text(report), idea=getattr(job, "idea", ""),
@@ -688,8 +722,7 @@ def prepare(job, plan, max_rewrites=2):
         break
     if report["fatal"]:
         shutil.rmtree(profile, ignore_errors=True)
-        raise PrepError("I could not use that website for this video: " + report["fatal"] +
-                        ". Many sites show a human-verification page to cloud machines. Try another website or tool, or describe it differently.")
+        raise SiteBlocked(report.get("fatal_domain") or "the website", report["fatal"], Path(report["preview"]) if report.get("preview") else None)
     dropped = prune_failed(plan, report) if not report["ok"] else 0
     if dropped:
         av.NOTIFY(f"⚠️ {dropped} step(s) could not be verified and were removed from the video:\n- " + "\n- ".join(report["issues"][:4]))

@@ -288,3 +288,12 @@ test("payload encryption round-trips (decrypted in Python by avx_job)", async ()
   (await import("node:fs")).writeFileSync("/tmp/enc_payload.txt", enc);
   assert.ok(enc.length > 20);
 });
+
+test("a failed or blocked video is refunded; a delivered one is not", async () => {
+  const w = world();
+  await w.bot.handle(w.msg(1, "an idea long enough for a video")); assert.equal(w.db.get(1).used, 1);
+  await w.bot.done(1, true); assert.equal(w.db.get(1).used, 0); assert.equal(w.db.get(1).active_until, 0);
+  await w.bot.handle(w.msg(1, "another idea long enough for a video")); assert.equal(w.db.get(1).used, 1);
+  await w.bot.done(1, false); assert.equal(w.db.get(1).used, 1);
+  await w.bot.done(1, true); await w.bot.done(1, true); assert.equal(w.db.get(1).used, 0);           // never below zero
+});

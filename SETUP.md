@@ -1,5 +1,7 @@
 # Free 24/7 video bot: Telegram + Cloudflare + GitHub (about 25 minutes, no credit card)
 
+> A click-by-click version for beginners is in the online guide "Video Bot - Complete Setup Guide" (same steps, more detail).
+
 ## How it works
 
 ```
@@ -54,7 +56,7 @@ ever in a file. In `.env` the model must be an **ID** (`gemini-4-hydrogen`), not
 | `TELEGRAM_BOT_TOKEN` | the BotFather token |
 | `GEMINI_API_KEY` | your **new** Gemini key |
 | `PAYLOAD_KEY` | run `python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"` and paste the output (keep a copy: the Worker needs the same value) |
-| `DONE_SECRET` | any long random text (the Worker needs the same value) |
+| `DONE_SECRET` | a random **hex** string, e.g. `python -c "import secrets;print(secrets.token_hex(24))"` (the Worker needs the same value) |
 | `DONE_URL` | `https://videobot.YOUR-SUBDOMAIN.workers.dev/done` (you get the real address in step 3) |
 
 3. Create the token the Worker uses to start jobs: *GitHub → Settings → Developer settings → Fine-grained tokens → Generate*:
@@ -71,11 +73,11 @@ wrangler d1 create videobot              # copy the database_id it prints into w
 wrangler d1 execute videobot --remote --file=schema.sql
 # edit wrangler.toml: GITHUB_REPO, ADMIN_IDS (your id), DEFAULT_LIMIT, MAX_ACTIVE
 wrangler secret put TELEGRAM_BOT_TOKEN
-wrangler secret put WEBHOOK_SECRET       # any long random text
+wrangler secret put WEBHOOK_SECRET       # random HEX text only (letters a-f and digits): Telegram rejects other symbols
 wrangler secret put DONE_SECRET          # SAME value as the GitHub secret
 wrangler secret put GITHUB_TOKEN         # the fine-grained token from step 2.3
 wrangler secret put PAYLOAD_KEY          # SAME value as the GitHub secret
-wrangler secret put SETUP_KEY            # any random text, used once below
+wrangler secret put SETUP_KEY            # random hex text, used once below
 wrangler deploy                          # prints https://videobot.<you>.workers.dev
 ```
 
@@ -111,6 +113,82 @@ New robot actions (in scripts, or written by Gemini):
 Use sign-up demos only on services that allow disposable e-mail. Many sites block data-centre IPs or ask for a captcha;
 the robot does not try to bypass captchas, phone checks or payments.
 
+
+## 4b. Use your existing agency group topic
+
+A topic link like `https://t.me/c/4427319619/98/99` means: chat id `-1004427319619` (`-100` + the first number), topic id `98`.
+In `worker/wrangler.toml` set `ALLOWED_CHAT_ID = "-1004427319619"` and `ALLOWED_THREAD_ID = "98"`, run `wrangler deploy` again and open `/setup?key=...` again.
+
+* The bot then serves **only that topic** (plus private chats) and answers **inside the topic** (never in General).
+* Members of that group are approved automatically (`AUTO_APPROVE_GROUP = "1"`); admins get a message with a Block button.
+* In the topic: `/video <idea>` or reply to a bot message. `TOPIC_PLAIN_TEXT = "1"` makes every message in the topic an idea
+  (the bot must then be a group admin, or have privacy mode off in BotFather).
+**Buttons that stay in the topic.** After deploying, an admin sends `/panel` once inside the topic: the main buttons (New video, Template,
+Voice, Formats, Captions, Frame, Video type, Extras, My status, Help) then stay at the bottom for everybody. When someone opens a
+sub-menu (for example Template) they get their **own** keyboard (it is "selective", only they see it) and their choices are saved per person;
+other people's keyboards do not change. Ordinary chat in the topic never starts a video. `/menu` brings a person's keyboard back.
+* **Existing bot:** reuse it only if it is the old video bot (stop the old program first). If it does other agency work, create a new bot:
+  pointing a webhook at this Worker switches off whatever that bot does now.
+
+
+## 4c. Version 5.1: rehearsal, synchronised recording, own accounts, animated explainers
+
+**What changed in the screen demos**
+* **Rehearsal first.** Before recording, the robot follows the script once in the background: every page, button, field and upload is
+  tried, results are timed, and anything blocked (captcha, "verify you are human", access denied, parked domain, login wall) is
+  reported. The report goes to Gemini, which rewrites the script around what really works (up to 2 rewrites). Steps that still fail are
+  removed. If the very first page is unusable you get a clear message instead of a useless video. Captchas are never bypassed.
+* **Own account.** If a feature needs an account, the rehearsal signs up first (temp mail, generated password) and the recording starts
+  already signed in. Accounts are kept per website (encrypted, in your D1 database) and re-used next time. If your script itself contains
+  a sign-up flow (`{email}`, `{password}`, `[verify]`), the video shows that flow with a fresh account instead.
+* **Voice first, performed in real time.** The voice is made before recording; every click/type/upload is scheduled on the word that talks
+  about it, the cursor glides to on-screen words the voice mentions and underlines them, gaps are filled with hovering/scrolling, and the
+  video plays at normal speed (no speed ramps = no stutter).
+* Recording at 720p (smoother on the free machine), no more "unsupported command-line flag" bar, Instagram output uses the same laptop layout.
+* New script tag `[waitfor Download | 25]` (wait until a result text appears) and plain-English "Wait for the download button".
+
+**New video kind: animated explainer.** In the bot: `🎞 Video kind` -> Animated explainer, `🌐 Language` -> English / Bangla / Hindi,
+`🎨 Template` then lists 4 themes. Gemini writes a storyboard (JSON) from a fixed library of components; the voice is made first; Chrome
+renders the animation frame by frame; small sound effects are generated. No image/video AI is needed for this style. Output: vertical 1080x1920.
+
+**To update an existing setup**
+1. GitHub: upload all changed files of the new zip (at least `autovideo.py`, every `avx_*.py`, `xinput_linux.py`, `requirements.txt`,
+   `fonts/`, `.github/workflows/make-video.yml`).
+2. Cloudflare: copy `worker/worker.js` and `worker/schema.sql` over yours (keep your `wrangler.toml`), run
+   `wrangler d1 execute videobot --remote --file=schema.sql` once (adds the `accounts` table), then `wrangler deploy`.
+3. Nothing else: the same secrets are used. `DONE_URL` and `DONE_SECRET` now also let the runner store its own accounts.
+
+
+## 4d. Version 6: smooth video, one-panel UI, topics, music, rollback
+
+* **Smoothness fixed.** Cause: smooth scrolling had been switched off (each mouse-wheel notch jumped about 100 px in one frame) and the
+  camera re-framed in steps. Now: smooth scrolling on with an eased cadence, calmer pointer travel, a camera built from smooth curves that
+  is clamped so the pointer is ALWAYS inside the view, and sub-pixel cursor drawing. Measured on a scroll-heavy test page: scroll step per
+  frame 120 px -> 30 px (jerk 120 -> 6), 0 zoom jumps (was 125 frames), pointer visible in 100% of frames. Run `tests/smooth_probe.py`
+  to measure on your own machine.
+* **Instagram sizes.** `instagram` is now 3:4 (1080x1440, matches the profile grid), `instagram45` is the classic 4:5 (1080x1350),
+  `vertical` 9:16 is for Reels/Stories/TikTok.
+* **One panel instead of changing keyboards.** `/settings` (or the ⚙️ button) opens ONE message with buttons that is edited in place:
+  no refresh problem, no stream of "Saved" messages (taps show a tiny toast). Each video has ONE status message that is edited while the
+  machine works. A static keyboard (🎬 New video, ⚙️ Settings, 🔥 Auto topic) never changes. After deploying, send `/start` (private) or
+  `/panel` (admin, in the topic) once so the old keyboard is replaced.
+* **Video kinds.** Settings > the first button chooses the kind: Real browser demo (mouse + keyboard) or Animated explainer. New
+  categories are one registry entry in `worker/worker.js` (`KINDS`) and one function in `avx_job.py` (`@kind("name")`).
+* **Auto topics.** Settings > Topic: Tech news, New GitHub repos, New AI models, New websites & tools. Press 🔥 Auto topic: the runner
+  gathers fresh items from free public sources (Hacker News, GitHub search, Hugging Face trending, RSS, Product Hunt), Gemini picks the
+  best one that was not covered before and builds the idea. Admins can add genres ("web-theme: free website theme prompts websites");
+  custom genres also use Gemini with Google Search grounding (has its own quota; keep it to one call per video).
+* **Music.** Settings > Music: auto / none / lo-fi / upbeat / tech / ambient / corporate / your own file (`music/custom.mp3` in the repo).
+  The tracks are generated by the bot (original, no licensing problems), fade in/out and duck under the voice. Business accounts on
+  Instagram should avoid commercial/trending songs (muting risk): use these, Meta's Sound Collection, or "No music" and add a trending
+  sound inside Instagram yourself.
+* **Rollback (admin only).** `/versions` lists the last commits: tap one and every job runs that version. `/rollback` goes one step
+  back, `/latest` returns to the newest. The video code is rolled back; the workflow file itself and the Worker are not: for the
+  Worker use `wrangler rollback` (or the Cloudflare dashboard > Deployments).
+
+**Update steps**: upload the changed files to GitHub (`autovideo.py`, all `avx_*.py`, `.github/workflows/make-video.yml`, `requirements.txt`);
+copy `worker/worker.js` and `worker/schema.sql`, run `wrangler d1 execute videobot --remote --file=schema.sql` then `wrangler deploy`.
+
 ## 5. What is removed, and what protects the group
 
 * Every video runs on a fresh GitHub machine, in a fresh Chrome profile, on its own virtual screen; the machine is destroyed after the
@@ -144,3 +222,21 @@ Telegram), payload encryption between JavaScript and Python, and the Gemini clie
 the live Gemini API, the live edge-tts voice and the live mail.tm service. Expect to fix small things on the first real run:
 set `DEBUG_LOGS=1`, send one test idea, and read the Actions log.
 I measured the voice but could not listen to it: try the four **Voice** levels and tell me which one you like.
+
+
+## Update to build 7.0
+
+1. On GitHub, open your repository, choose **Add file > Upload files**, and drag in EVERYTHING inside the unzipped `v7` folder
+   (including the `.github`, `fonts` and `worker` folders). Commit. Uploading only some files is what left the old video code running before.
+2. **Settings > Secrets and variables > Actions > Secrets**: keep your existing secrets and add any backup keys you have, with these exact names:
+   `GROQ_API_KEY` (most useful: fast, generous, and gives exact subtitle timing), `ZAI_API_KEY`, `OPENROUTER_API_KEY`, then optionally
+   `OVH_API_KEY`, `MODELSCOPE_API_KEY`, `KILO_API_KEY`, `REQUESTY_API_KEY`, `COHERE_API_KEY`.
+   `KADO_API_KEY` and `CHEAPLLM_API_KEY` work too, but they are unknown resellers that can read your prompts: better left out.
+3. **Actions > check-ai-keys > Run workflow**, open the run: each key shows OK or FAIL, plus the natural voice.
+4. Make one video. The status message must end with **build 7.0**. If it doesn't, step 1 did not take.
+
+The Cloudflare Worker did not change in this build. To go back to the previous version use `/rollback` in Telegram.
+
+What changed: natural Gemini voice (classic voice as backup; `GEMINI_TTS=0` as a repository variable switches it off), backup AI providers,
+block walls are detected while recording, auto topics fall back to an animated video when every site blocks the robot, the first website
+is loaded before recording starts, and animated videos gained real page screenshots, chat/flow/chart/terminal visuals and fuller layouts.

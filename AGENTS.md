@@ -90,3 +90,19 @@ instead of ffmpeg + the built-in edit step, only if it can be automated reliably
 - `worker/` Cloudflare Worker (Telegram menus, roles, quotas, saved video type) -> `.github/workflows/make-video.yml` (one fresh machine per video).
 - Rules unchanged: never click/type through Playwright (it only reads positions); the only Playwright call that touches input is handing a file to the native file chooser that a REAL click opened.
 - Tests: `tests/run_all.sh` (offline).
+
+## v5.1 additions
+- `avx_director.py` voice-first real-time choreography (cue sheet per scene: actions on the word, pointing + underline overlay, activity fillers). `autovideo.SYNC_MODE` (env AUTOVIDEO_SYNC=0 for the old speed-ramp edit).
+- `avx_prep.py` rehearsal, auto sign-up/login (`AccountStore` -> Worker `/accounts`, encrypted), report -> `avx_gemini.revise_script`, prune failed steps.
+- `avx_motion.py` + `avx_motion_html.py` animated explainer: storyboard JSON -> HTML page with `seek(t)` -> Chrome frames -> ffmpeg. `examples/storyboard_sample.json`.
+- Policy: never defeat captchas/phone checks/payments; report them and rewrite the script.
+
+## v6 additions
+- Smoothness: `--enable-smooth-scrolling` (never disable it), eased wheel cadence, `camera_zoom_track` + `camera_path` (zero-phase smoothing + pointer-visibility clamp), sub-pixel `blit_cursor`. Measure with `tests/smooth_probe.py`.
+- `avx_music.py` generated music + ducked mix; `avx_research.py` auto topics; `avx_job.py` has `Status` (one edited message) and `KIND_RUNNERS` registry.
+- `worker/worker.js` is panel-based (inline keyboard edited in place). Callback data: `p|<ownerId>|<page>|<act>`; `ap:<id>`/`bl:<id>` for approvals. Config table keys: `genres`, `ref`.
+
+## v7
+- `avx_speech.py` Gemini speech, one take cut at pauses; Groq Whisper (optional) word timings; classic voice is the fallback.
+- Provider keys must be listed in BOTH workflow files. `python avx_llm.py check` tests them.
+- `avx_motion.capture_shots` real screenshots; a blocked page is dropped, never shown.
